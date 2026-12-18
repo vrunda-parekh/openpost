@@ -891,10 +891,15 @@ func (w *BackgroundWorker) finishFailedJob(ctx context.Context, job *models.Job,
 		job.Attempts++
 	}
 	definition, registered := jobregistry.Lookup(job.Type)
+	retriesExhausted := false
 	switch {
 	case failure.preserveAttempts:
 		job.Status = jobStatusPending
 		job.RunAt = time.Now().UTC().Add(failure.retryAfter)
+	case failure.continuation:
+		job.Status = jobStatusPending
+		job.RunAt = time.Now().UTC().Add(failure.retryAfter)
+		retriesExhausted = job.Attempts >= job.MaxAttempts
 	case registered && definition.Recurrence > 0 && failure.retryable && job.Attempts >= job.MaxAttempts:
 		job.Status = jobStatusPending
 		job.Attempts = 0
@@ -948,7 +953,9 @@ func (w *BackgroundWorker) finishFailedJob(ctx context.Context, job *models.Job,
 		projectFailure = func(txCtx context.Context, tx bun.IDB) error {
 			return w.services.ImageGeneration.MarkTerminalJobFailure(txCtx, tx, job.Payload)
 		}
-	case job.Status == jobStatusFailed && job.Type == jobregistry.TypePublishPublication && w.terminalPublishMarker != nil:
+	case (job.Status == jobStatusFailed || retriesExhausted) && job.Type == jobregistry.TypePublishPublication && w.terminalPublishMarker != nil:
+		// A continuation that spent its attempts stops retrying the failed
+		// destinations; only the pending receipt keeps the job alive.
 		projectFailure = func(txCtx context.Context, tx bun.IDB) error {
 			return w.terminalPublishMarker.MarkTerminalPublishFailure(txCtx, tx, job.ID, job.Type, job.Payload)
 		}
@@ -1122,6 +1129,9 @@ type classifiedJobFailure struct {
 	retryAfter       time.Duration
 	message          string
 	preserveAttempts bool
+	// continuation keeps a publish job pending for a provider receipt even
+	// after its retried destinations have spent the attempt budget.
+	continuation bool
 }
 
 func (w *BackgroundWorker) classifyJobFailure(ctx context.Context, job *models.Job, processErr error) classifiedJobFailure {
@@ -1201,7 +1211,13 @@ func classifyJobContinuation(processErr error) (classifiedJobFailure, bool) {
 	}
 	var directed *publisher.RetryableError
 	if errors.As(processErr, &directed) && (directed.Failure.Code == "provider_submission_pending" || directed.Failure.Code == "tiktok_inbox_delivered") {
-		return classifiedJobFailure{retryable: true, retryAfter: directed.Failure.RetryAfter, message: directed.Failure.Message, preserveAttempts: true}, true
+		// Reconciling a pending receipt never spends attempts. A pass that also
+		// sent another destination again does, so that destination still
+		// reaches its retry limit while the receipt keeps reconciling.
+		return classifiedJobFailure{
+			retryable: true, retryAfter: directed.Failure.RetryAfter, message: directed.Failure.Message,
+			preserveAttempts: !publisher.RetriesBesidePending(processErr), continuation: true,
+		}, true
 	}
 	if retryAfter, continuation := repostservice.IsExecutionContinuation(processErr); continuation {
 		return classifiedJobFailure{

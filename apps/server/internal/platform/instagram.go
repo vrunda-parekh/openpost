@@ -1528,9 +1528,27 @@ func instagramPendingOrRejected(pending PublishResult, err error) (PublishResult
 	if errors.As(err, &providerErr) && providerErr.StatusCode >= 400 && providerErr.StatusCode < 500 && providerErr.StatusCode != http.StatusRequestTimeout && providerErr.StatusCode != http.StatusTooManyRequests {
 		pending.SubmissionState = PublishSubmissionRejected
 		pending.RetrySafety = PublishRetryNever
+		// Earlier Stories of a sequence stay live after a later one is
+		// rejected. Report their identity so the rejection is never replayed.
+		pending.ExternalID = instagramLiveStoryIDs(pending.ProviderReference)
 		return pending, err
 	}
 	return instagramPendingWithError(pending, err)
+}
+
+// instagramLiveStoryIDs returns the Stories a sequence checkpoint records as
+// published, joined as a successful sequence reports them.
+func instagramLiveStoryIDs(providerReference string) string {
+	checkpoint, err := parseInstagramPublishCheckpoint(providerReference)
+	if err != nil {
+		return ""
+	}
+	switch checkpoint.kind {
+	case instagramCheckpointStoryKind, instagramCheckpointStoryMakeKind, instagramCheckpointStoryPostKind:
+		return strings.Join(checkpoint.references, ",")
+	default:
+		return ""
+	}
 }
 
 // instagramRejectionConfirmed reports whether Meta refused the request with a

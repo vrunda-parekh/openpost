@@ -79,6 +79,70 @@ func TestLostLeaseDoesNotRewriteShownRetryTime(t *testing.T) {
 	}
 }
 
+// pendingBesideRateLimit is a publication job result the way the publisher
+// reports it: destination A waits for its provider receipt while destination
+// B was rate limited and sent again.
+func pendingBesideRateLimit(t *testing.T) error {
+	t.Helper()
+	pending := &publisher.RetryableError{RenditionID: "rendition-a", Failure: deliveryfailure.Failure{
+		Kind: deliveryfailure.KindProviderProcessing, Code: "provider_submission_pending", Retryable: true, RetryAfter: time.Minute,
+	}}
+	limited := &publisher.RetryableError{RenditionID: "rendition-b", Failure: deliveryfailure.Classify(&platform.HTTPError{StatusCode: 429})}
+	return publisher.JoinPendingWithRetry(pending, limited)
+}
+
+func TestRetriedDestinationBesidePendingReceiptReachesItsAttemptLimit(t *testing.T) {
+	t.Parallel()
+	db := createTestDB(t)
+	seedRetryingDestinations(t, db, time.Now().UTC())
+	_, err := db.NewUpdate().Model((*models.Rendition)(nil)).Set("status = ?", models.RenditionStatusPublishing).
+		Set("error_retryable = false").Where("id = ?", "rendition-a").Exec(t.Context())
+	require.NoError(t, err)
+	worker := NewWorker(db, "retry-worker", time.Second, Services{Publisher: publisher.NewService(db, nil), Storage: stubStorage{}})
+	job := &models.Job{
+		ID: "publish-both", Type: jobregistry.TypePublishPublication, ScopeID: "publication-terminal",
+		Payload: `{"publication_id":"publication-terminal","rendition_id":"rendition-b"}`,
+		Status:  jobStatusProcessing, LockedBy: worker.workerID, LeaseGeneration: 1, MaxAttempts: 3, RunAt: time.Now().UTC(),
+	}
+	_, err = db.NewInsert().Model(job).Exec(t.Context())
+	require.NoError(t, err)
+
+	pass := func(processErr error) models.Job {
+		t.Helper()
+		worker.finishFailedJob(t.Context(), job, processErr)
+		var persisted models.Job
+		require.NoError(t, db.NewSelect().Model(&persisted).Where("id = ?", job.ID).Scan(t.Context()))
+		// The next execution claims the job again.
+		_, err := db.NewUpdate().Model((*models.Job)(nil)).Set("status = ?", jobStatusProcessing).
+			Set("locked_by = ?", worker.workerID).Set("lease_generation = lease_generation + 1").Where("id = ?", job.ID).Exec(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, db.NewSelect().Model(job).Where("id = ?", job.ID).Scan(t.Context()))
+		return persisted
+	}
+	retryable := func(id string) bool {
+		var rendition models.Rendition
+		require.NoError(t, db.NewSelect().Model(&rendition).Where("id = ?", id).Scan(t.Context()))
+		return rendition.ErrorRetryable
+	}
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		persisted := pass(pendingBesideRateLimit(t))
+		require.Equal(t, jobStatusPending, persisted.Status, "the pending receipt keeps the job alive")
+		require.Equal(t, attempt, persisted.Attempts, "each pass that retried B spends an attempt")
+		require.Equal(t, attempt < 3, retryable("rendition-b"), "B stops retrying once the budget is spent")
+	}
+
+	// Later passes only reconcile A's receipt and spend nothing.
+	persisted := pass(&publisher.RetryableError{RenditionID: "rendition-a", Failure: deliveryfailure.Failure{
+		Code: "provider_submission_pending", Retryable: true, RetryAfter: time.Minute,
+	}})
+	require.Equal(t, jobStatusPending, persisted.Status)
+	require.Equal(t, 3, persisted.Attempts)
+	var a models.Rendition
+	require.NoError(t, db.NewSelect().Model(&a).Where("id = ?", "rendition-a").Scan(t.Context()))
+	require.Equal(t, models.RenditionStatusPublishing, a.Status, "the pending destination is untouched")
+}
+
 func TestRetryTimeChangesOnlyTheRetriedDestination(t *testing.T) {
 	t.Parallel()
 	db := createTestDB(t)

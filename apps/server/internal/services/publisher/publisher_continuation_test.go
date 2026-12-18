@@ -61,10 +61,58 @@ func TestPendingDestinationSurvivesLongerRateLimitOnAnotherDestination(t *testin
 	require.Equal(t, 1, pending.publishCalls, "the accepted provider write must not be repeated")
 }
 
-type mixedPendingPublisherAdapter struct{ *pendingPublisherAdapter }
+// A pending receipt keeps the job reconciling, but each pass that sends a
+// rate-limited destination again must say so, and once the job's budget for
+// that destination is spent, later passes only reconcile the receipt.
+func TestRateLimitedDestinationBesidePendingReceiptSpendsItsAttempts(t *testing.T) {
+	t.Parallel()
+	base := &fakePublisherAdapter{}
+	srv := newPublisherLifecycleTestServer(t, base)
+	pending := &pendingPublisherAdapter{fakePublisherAdapter: base}
+	mixed := &mixedPendingPublisherAdapter{pendingPublisherAdapter: pending}
+	srv.service.SetProvider("x", mixed)
+	var account models.SocialAccount
+	require.NoError(t, srv.db.NewSelect().Model(&account).Where("id = ?", "account-1").Scan(t.Context()))
+	account.ID, account.AccountID, account.Slug = "account-2", "rate-limited-account", "rate-limited-account"
+	_, err := srv.db.NewInsert().Model(&account).Exec(t.Context())
+	require.NoError(t, err)
+	_, err = srv.db.NewInsert().Model(&models.Rendition{ID: "rendition-2", PublicationID: "publication-1", SocialAccountID: account.ID, Platform: "x", Profile: models.ContentProfileShortText, Body: "Another destination", Status: models.RenditionStatusReady}).Exec(t.Context())
+	require.NoError(t, err)
+	ctx, payload := srv.authorizedPublicationJob(t)
+
+	for pass := 1; pass <= 3; pass++ {
+		err := srv.service.HandlePublishPublicationJob(ctx, payload)
+		var continuation *RetryableError
+		require.ErrorAs(t, err, &continuation)
+		require.Equal(t, "provider_submission_pending", continuation.Failure.Code, "the pending receipt still directs the job")
+		require.True(t, RetriesBesidePending(err), "pass %d sent the rate-limited destination again", pass)
+		require.Equal(t, pass, mixed.rateLimitedSends)
+	}
+
+	// The worker spent the job's attempts and stopped retrying the destination.
+	var job models.Job
+	require.NoError(t, srv.db.NewSelect().Model(&job).Where("id = ?", srv.jobID).Scan(ctx))
+	require.NoError(t, srv.service.MarkTerminalPublishFailure(ctx, srv.db, job.ID, job.Type, job.Payload))
+	err = srv.service.HandlePublishPublicationJob(ctx, payload)
+	var continuation *RetryableError
+	require.ErrorAs(t, err, &continuation)
+	require.Equal(t, "provider_submission_pending", continuation.Failure.Code, "the receipt keeps reconciling")
+	require.False(t, RetriesBesidePending(err), "an exhausted destination is not sent again")
+	require.Equal(t, 3, mixed.rateLimitedSends)
+	var limited models.Rendition
+	require.NoError(t, srv.db.NewSelect().Model(&limited).Where("id = ?", "rendition-2").Scan(ctx))
+	require.Equal(t, models.RenditionStatusFailed, limited.Status)
+	require.False(t, limited.ErrorRetryable)
+}
+
+type mixedPendingPublisherAdapter struct {
+	*pendingPublisherAdapter
+	rateLimitedSends int
+}
 
 func (p *mixedPendingPublisherAdapter) Publish(ctx context.Context, token, accountID string, req *platform.PublishRequest) (platform.PublishResult, error) {
 	if accountID == "rate-limited-account" {
+		p.rateLimitedSends++
 		return platform.PublishResult{}, &platform.HTTPError{StatusCode: 429, RetryAfter: 15 * time.Minute}
 	}
 	return p.pendingPublisherAdapter.Publish(ctx, token, accountID, req)

@@ -309,7 +309,7 @@ func (o *publishOutcome) finalizationErr(finalizeErr error) error {
 		if o.retry != nil && o.retry.Failure.RetryAfter > o.pending.Failure.RetryAfter {
 			o.pending.Failure.RetryAfter = o.retry.Failure.RetryAfter
 		}
-		return errors.Join(finalizeErr, o.pending, o.panics, o.state)
+		return errors.Join(finalizeErr, JoinPendingWithRetry(o.pending, o.retry), o.panics, o.state)
 	}
 	if o.retry != nil {
 		return errors.Join(finalizeErr, o.retry, o.panics, o.state)
@@ -327,7 +327,7 @@ func (o *publishOutcome) err() error {
 		if o.retry != nil && o.retry.Failure.RetryAfter > o.pending.Failure.RetryAfter {
 			o.pending.Failure.RetryAfter = o.retry.Failure.RetryAfter
 		}
-		return errors.Join(o.pending, collected)
+		return errors.Join(JoinPendingWithRetry(o.pending, o.retry), collected)
 	case o.retry != nil:
 		return errors.Join(o.retry, collected)
 	case o.terminalWrite != nil:
@@ -335,6 +335,32 @@ func (o *publishOutcome) err() error {
 	default:
 		return collected
 	}
+}
+
+// JoinPendingWithRetry is a publication job result with a pending provider
+// receipt. A retried destination travels beside it, so each such pass still
+// spends the job's attempt budget while the receipt keeps reconciling.
+func JoinPendingWithRetry(pending, retry *RetryableError) error {
+	if retry == nil {
+		return pending
+	}
+	return errors.Join(pending, &retryBesidePendingError{retry})
+}
+
+// retryBesidePendingError marks a retryable failure that shares its job result
+// with a pending provider receipt. It is deliberately not a *RetryableError, so
+// callers that look for the job's directed failure still find the continuation.
+type retryBesidePendingError struct{ retry *RetryableError }
+
+func (e *retryBesidePendingError) Error() string { return e.retry.Error() }
+
+// RetriesBesidePending reports whether a publication job result keeps a
+// pending provider receipt and also retries another destination. The worker
+// keeps the job as a continuation but counts the pass against the retried
+// destinations' attempt budget.
+func RetriesBesidePending(err error) bool {
+	var marker *retryBesidePendingError
+	return errors.As(err, &marker)
 }
 
 func (s *Service) recordRenditionFailure(ctx context.Context, publication *models.Publication, rendition *models.Rendition, wasRetry bool, err error, outcome *publishOutcome) {
@@ -345,14 +371,17 @@ func (s *Service) recordRenditionFailure(ctx context.Context, publication *model
 		outcome.terminalWrite = err
 	}
 	failure := deliveryfailure.Classify(err).Named(rendition.Platform)
-	if failure.Retryable && (outcome.retry == nil || failure.RetryAfter > outcome.retry.Failure.RetryAfter) {
+	_, pending := providerwrite.IsPending(err)
+	// retry holds only destinations that send again; a pending receipt
+	// reconciles through the continuation instead.
+	if failure.Retryable && !pending && (outcome.retry == nil || failure.RetryAfter > outcome.retry.Failure.RetryAfter) {
 		outcome.retry = &RetryableError{Failure: failure, Provider: rendition.Platform, RenditionID: rendition.ID}
 	}
 	if stateErr := s.persistRenditionOutcome(ctx, rendition.ID, failure); stateErr != nil {
 		log.Printf("[Publisher] Failed to persist rendition %s outcome: %v", rendition.ID, stateErr)
 		outcome.state = errors.Join(outcome.state, stateErr)
 	}
-	if _, pending := providerwrite.IsPending(err); pending {
+	if pending {
 		outcome.pending = &RetryableError{Failure: failure, Provider: rendition.Platform, RenditionID: rendition.ID}
 		return
 	}
