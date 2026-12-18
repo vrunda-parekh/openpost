@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -266,11 +265,6 @@ func dropAbandonedDatabases(ctx context.Context, admin, currentTemplate string) 
 		}
 		_ = dropDatabase(ctx, admin, name)
 	}
-}
-
-func processAlive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func dropDatabase(ctx context.Context, admin, name string) error {
