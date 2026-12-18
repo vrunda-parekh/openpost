@@ -136,7 +136,7 @@ func (s *LocalStorage) Save(ctx context.Context, id string, reader io.Reader) (s
 	if err := outFile.Close(); err != nil {
 		return "", err
 	}
-	if err := root.Rename(temporaryKey, key); err != nil {
+	if err := replaceInRoot(ctx, root, temporaryKey, key); err != nil {
 		return "", err
 	}
 
