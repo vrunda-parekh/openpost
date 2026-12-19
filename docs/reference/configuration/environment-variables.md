@@ -241,12 +241,13 @@ Example:
   {
     "provider": "facebook",
     "client_id": "your-meta-app-id",
-    "client_secret": "your-meta-app-secret"
+    "client_secret": "your-meta-app-secret",
+    "config_id": "your-facebook-login-for-business-config-id"
   }
 ]
 ```
 
-If `redirect_uri` is omitted, OpenPost derives `https://your-domain.com/api/v1/accounts/facebook/callback` from `OPENPOST_APP_URL`. Facebook media publishing requires `OPENPOST_MEDIA_URL` or `OPENPOST_S3_PUBLIC_BASE_URL` to point at public HTTPS media URLs.
+When set, `config_id` selects a Facebook Login for Business configuration and replaces the classic OAuth scope list. For basic Page selection and publishing, that Meta configuration must grant `pages_show_list`, `pages_read_engagement`, and `pages_manage_posts`. Optional Page discovery, comments, and messaging need their corresponding additional permissions. If `redirect_uri` is omitted, OpenPost derives `https://your-domain.com/api/v1/accounts/facebook/callback` from `OPENPOST_APP_URL`. Facebook media publishing requires `OPENPOST_MEDIA_URL` or `OPENPOST_S3_PUBLIC_BASE_URL` to point at public HTTPS media URLs.
 
 ## Instagram
 

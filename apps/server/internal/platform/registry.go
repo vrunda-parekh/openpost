@@ -106,7 +106,9 @@ var appBuilders = map[string]appBuilder{
 		if strings.TrimSpace(app.ClientID) == "" {
 			return nil, fmt.Errorf("facebook provider app requires client_id")
 		}
-		return NewFacebookAdapter(app.ClientID, app.ClientSecret, app.RedirectURI), nil
+		adapter := NewFacebookAdapter(app.ClientID, app.ClientSecret, app.RedirectURI)
+		adapter.configID = app.ConfigID
+		return adapter, nil
 	},
 	providerGoogleBusiness: func(app AppConfig, _ RegistryOptions) (Adapter, error) {
 		if strings.TrimSpace(app.ClientID) == "" {

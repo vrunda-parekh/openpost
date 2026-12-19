@@ -120,6 +120,28 @@ func TestProviderAppAdminUpsertsEncryptedAppAndListsRedactedRows(t *testing.T) {
 	require.True(t, list[0].SecretConfigured)
 }
 
+func TestProviderAppAdminRoundTripsFacebookLoginBusinessConfigID(t *testing.T) {
+	t.Parallel()
+
+	srv := newProviderAppAdminTestServer(t, true)
+	resp := srv.requestJSON(t, http.MethodPost, "/api/v1/admin/provider-apps", map[string]any{
+		"provider": "facebook", "client_id": "meta-app-id", "client_secret": "meta-app-secret",
+		"config_id": "business-config", "redirect_uri": "https://app.test/api/v1/accounts/facebook/callback",
+	})
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.NotContains(t, resp.Body.String(), "meta-app-secret")
+	var saved SaveProviderAppResponse
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &saved))
+	require.Equal(t, "business-config", saved.App.ConfigID)
+
+	listResp := srv.requestJSON(t, http.MethodGet, "/api/v1/admin/provider-apps", nil)
+	require.Equal(t, http.StatusOK, listResp.Code, listResp.Body.String())
+	var listed []ProviderAppResponse
+	require.NoError(t, json.Unmarshal(listResp.Body.Bytes(), &listed))
+	require.Len(t, listed, 1)
+	require.Equal(t, "business-config", listed[0].ConfigID)
+}
+
 func TestProviderAppAdminStoresBotSecretsEncryptedAndReturnsOnlyPresence(t *testing.T) {
 	t.Parallel()
 

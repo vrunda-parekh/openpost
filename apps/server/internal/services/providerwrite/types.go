@@ -32,6 +32,10 @@ const (
 	DeliveryAmbiguous         = "ambiguous"
 	DeliveryManualResolution  = "manual_resolution"
 
+	// OperationPublish is the operation of a destination's main post. Only
+	// these writes project into the destination's delivery.
+	OperationPublish = "publish"
+
 	RecoveryNone             = "none"
 	RecoveryRetry            = "retry"
 	RecoveryReconcile        = "reconcile"

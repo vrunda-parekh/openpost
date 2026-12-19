@@ -31,6 +31,7 @@ type ProviderAppResponse struct {
 	Name                    string `json:"name,omitempty" doc:"Optional provider app display name"`
 	ClientID                string `json:"client_id" doc:"OAuth client or application ID"`
 	RedirectURI             string `json:"redirect_uri,omitempty" doc:"OAuth redirect URI"`
+	ConfigID                string `json:"config_id,omitempty" doc:"Meta Facebook Login for Business configuration ID"`
 	InstanceURL             string `json:"instance_url,omitempty" doc:"Federated provider instance URL"`
 	BotUsername             string `json:"bot_username,omitempty" doc:"Public bot username without the at-sign"`
 	IsActive                bool   `json:"is_active" doc:"Whether this app is active"`
@@ -57,6 +58,7 @@ type SaveProviderAppInput struct {
 		ClientID       string  `json:"client_id,omitempty" doc:"OAuth client or application ID"`
 		ClientSecret   *string `json:"client_secret,omitempty" doc:"OAuth client secret. Omit to preserve the existing secret when updating."`
 		RedirectURI    string  `json:"redirect_uri,omitempty" doc:"OAuth redirect URI"`
+		ConfigID       string  `json:"config_id,omitempty" doc:"Meta Facebook Login for Business configuration ID"`
 		InstanceURL    string  `json:"instance_url,omitempty" doc:"Federated provider instance URL"`
 		BotToken       *string `json:"bot_token,omitempty" doc:"Bot token. Omit to preserve the encrypted value when updating."`
 		BotUsername    string  `json:"bot_username,omitempty" doc:"Public Telegram bot username"`
@@ -174,6 +176,7 @@ func (h *ProviderAppHandler) listProviderApps(ctx context.Context, _ *struct{}) 
 			Name:                    app.Name,
 			ClientID:                app.ClientID,
 			RedirectURI:             app.RedirectURI,
+			ConfigID:                app.ConfigID,
 			InstanceURL:             app.InstanceURL,
 			BotUsername:             app.BotUsername,
 			IsActive:                true,
@@ -207,6 +210,7 @@ func (h *ProviderAppHandler) saveProviderApp(ctx context.Context, input *SavePro
 		Name:           input.Body.Name,
 		ClientID:       input.Body.ClientID,
 		RedirectURI:    input.Body.RedirectURI,
+		ConfigID:       input.Body.ConfigID,
 		InstanceURL:    input.Body.InstanceURL,
 		BotUsername:    input.Body.BotUsername,
 	})
@@ -228,6 +232,7 @@ func (h *ProviderAppHandler) saveProviderApp(ctx context.Context, input *SavePro
 		ClientID:       appConfig.ClientID,
 		ClientSecret:   input.Body.ClientSecret,
 		RedirectURI:    appConfig.RedirectURI,
+		ConfigID:       appConfig.ConfigID,
 		InstanceURL:    appConfig.InstanceURL,
 		BotToken:       input.Body.BotToken,
 		BotUsername:    appConfig.BotUsername,
@@ -281,6 +286,7 @@ func providerAppResponse(app models.ProviderApp) ProviderAppResponse {
 		Name:                    app.Name,
 		ClientID:                app.ClientID,
 		RedirectURI:             app.RedirectURI,
+		ConfigID:                app.ConfigID,
 		InstanceURL:             app.InstanceURL,
 		BotUsername:             app.BotUsername,
 		IsActive:                app.IsActive,

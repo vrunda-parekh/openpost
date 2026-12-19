@@ -183,6 +183,37 @@ func TestInstagramStoryOrdinaryClientErrorStaysADefiniteRejection(t *testing.T) 
 	require.Equal(t, "meta:100", delivery.SafeErrorCode)
 }
 
+// A rejection of a later Story proves only that Story was not published: the
+// earlier Stories are live. The delivery must keep their identity and must not
+// offer a retry that would publish them again.
+func TestInstagramStoryRejectionAfterAnEarlierStoryPublishedNeverRepublishesIt(t *testing.T) {
+	shape := storyShape{"later story in a sequence", 2, 1}
+	graph := &storyGraph{t: t, containerStatus: "FINISHED", publishAnswers: shape.storyAnswers(storyAnswer{http.StatusBadRequest, ordinaryRejectionBody})}
+	run := runMetaWrite(t, instagramStoryScenario(graph, shape.stories), http.StatusBadRequest)
+
+	require.Error(t, run.err)
+	require.False(t, providerwrite.IsAmbiguous(run.err))
+	_, pending := providerwrite.IsPending(run.err)
+	require.False(t, pending)
+	require.Equal(t, 2, run.graph.writes["media_publish"], "Story 0 published and Story 1 was rejected")
+
+	attempt := run.attempt(t)
+	require.Equal(t, providerwrite.StatusDefiniteFailure, attempt.Status)
+	require.Equal(t, string(platform.PublishRetryNever), attempt.RetrySafety, "a partly live Story sequence is never safe to send again")
+	require.Equal(t, "post-1", attempt.ExternalID, "the live Story stays inspectable")
+
+	delivery := run.delivery(t)
+	require.Equal(t, providerwrite.DeliveryRejected, delivery.State)
+	require.Equal(t, "post-1", delivery.ExternalID)
+	require.NotEqual(t, providerwrite.RecoveryRetry, providerwrite.DeliveryRecoveryAction(delivery))
+	require.ErrorIs(t, run.manualRetry(t), lifecycle.ErrRetryNeedsRecovery, "the retry button, API, CLI and MCP must refuse to resend")
+
+	// A repeated job reopens the same operation and must not send it again.
+	require.Error(t, run.executeAgain(t))
+	require.Equal(t, 1, run.sends)
+	require.Equal(t, 2, run.graph.writes["media_publish"], "Story 0 must never be published a second time")
+}
+
 // A rejection Meta confirmed (a 4xx status) proves the publish did not happen,
 // so the Story returns to its reusable container and publishes once the delay
 // has passed. The decision uses the status Meta sent: a 5xx or 408 with a

@@ -452,7 +452,15 @@ func (s *Service) persistSendFailure(
 		sendErr = errors.New("provider returned an unknown submission state")
 	}
 	if result.SubmissionState == platform.PublishSubmissionRejected || definitelyRejected(sendErr) {
-		if err := s.persistDefiniteFailure(ctx, attempt, platform.PublishSubmissionRejected, platform.PublishRetrySafe, sendErr); err != nil {
+		// A rejection proves only that the rejected request did nothing. When
+		// the provider already issued a post identity for this write, part of
+		// it is live: sending the whole write again would duplicate that part.
+		retrySafety, live := platform.PublishRetrySafe, platform.PublishResult{}
+		if result.ExternalID != "" {
+			retrySafety = platform.PublishRetryNever
+			live = platform.PublishResult{ExternalID: result.ExternalID, ExternalURL: result.ExternalURL}
+		}
+		if err := s.persistDefiniteFailure(ctx, attempt, platform.PublishSubmissionRejected, retrySafety, sendErr, live); err != nil {
 			return platform.PublishResult{}, err
 		}
 		return platform.PublishResult{}, sendErr
@@ -538,15 +546,21 @@ func (s *Service) persistDefiniteFailure(
 	submission platform.PublishSubmissionState,
 	retrySafety platform.PublishRetrySafety,
 	failure error,
+	live ...platform.PublishResult,
 ) error {
 	now := s.now()
 	durableCtx, cancel := durableContext(ctx)
 	defer cancel()
 	return s.db.RunInTx(durableCtx, &sql.TxOptions{}, func(txCtx context.Context, tx bun.Tx) error {
-		result, err := tx.NewUpdate().Model((*models.ProviderWriteAttempt)(nil)).
+		query := tx.NewUpdate().Model((*models.ProviderWriteAttempt)(nil)).
 			Set("status = ?", StatusDefiniteFailure).
 			Set("submission_state = ?", submission).
-			Set("retry_safety = ?", retrySafety).
+			Set("retry_safety = ?", retrySafety)
+		// Keep the identity of a partly live write inspectable.
+		if len(live) > 0 && live[0].ExternalID != "" {
+			query = query.Set("external_id = ?", live[0].ExternalID).Set("external_url = ?", live[0].ExternalURL)
+		}
+		result, err := query.
 			Apply(withProviderError(failure)).
 			Set("completed_at = ?", now).
 			Set("updated_at = ?", now).
@@ -574,6 +588,8 @@ func (s *Service) persistAmbiguous(ctx context.Context, attempt *models.Provider
 			Set("submission_state = ?", platform.PublishSubmissionUnknown).
 			Set("provider_state = ?", result.ProviderState).
 			Set("provider_reference = ?", result.ProviderReference).
+			Set("external_id = ?", result.ExternalID).
+			Set("external_url = ?", result.ExternalURL).
 			Set("retry_safety = ?", retrySafety).
 			Apply(withProviderError(failure)).
 			Set("reconcile_after = NULL").
@@ -693,6 +709,15 @@ func (s *Service) syncDeliveryTx(
 	if attempt.PublicationID == "" || attempt.RenditionID == "" {
 		return nil
 	}
+	// The delivery describes the destination's main post. Child writes such
+	// as replies keep their outcome on their own attempt only.
+	if attempt.Operation != OperationPublish {
+		return nil
+	}
+	externalID, externalURL, err := s.deliveryIdentityTx(ctx, tx, attempt)
+	if err != nil {
+		return err
+	}
 	now := s.now()
 	delivery := &models.ProviderDelivery{
 		ID:                      uuid.NewString(),
@@ -707,8 +732,8 @@ func (s *Service) syncDeliveryTx(
 		CurrentAttemptID:        attempt.ID,
 		CurrentAttemptNumber:    attempt.AttemptNumber,
 		CurrentAttemptCreatedAt: attempt.CreatedAt,
-		ExternalID:              attempt.ExternalID,
-		ExternalURL:             attempt.ExternalURL,
+		ExternalID:              externalID,
+		ExternalURL:             externalURL,
 		RetrySafety:             attempt.RetrySafety,
 		SafeErrorClass:          attempt.SafeErrorClass,
 		SafeErrorCode:           attempt.SafeErrorCode,
@@ -753,8 +778,31 @@ func (s *Service) syncDeliveryTx(
 	if reconciled {
 		query = query.Set("last_reconciled_at = EXCLUDED.last_reconciled_at")
 	}
-	_, err := query.Exec(ctx)
+	_, err = query.Exec(ctx)
 	return err
+}
+
+// deliveryIdentityTx returns the post identity a delivery shows for an attempt.
+// A thread publishes each part as its own operation. The destination's post is
+// the first one any of its publish operations recorded: later parts update the
+// delivery state but keep that identity, while later outcomes of the operation
+// that recorded it may still replace it.
+func (s *Service) deliveryIdentityTx(ctx context.Context, tx bun.Tx, attempt models.ProviderWriteAttempt) (string, string, error) {
+	var root models.ProviderWriteAttempt
+	err := tx.NewSelect().Model(&root).
+		Column("operation_id", "external_id", "external_url").
+		Where("publication_id = ? AND rendition_id = ? AND target_key = ?", attempt.PublicationID, attempt.RenditionID, attempt.TargetKey).
+		Where("operation = ? AND external_id <> ''", OperationPublish).
+		Order("created_at ASC", "attempt_number ASC").
+		Limit(1).
+		Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && root.OperationID == attempt.OperationID) {
+		return attempt.ExternalID, attempt.ExternalURL, nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("load provider delivery identity: %w", err)
+	}
+	return root.ExternalID, root.ExternalURL, nil
 }
 
 func deliveryState(attempt models.ProviderWriteAttempt) string {
@@ -809,7 +857,7 @@ func deliveryTerminalReason(attempt models.ProviderWriteAttempt) string {
 func (s *Service) MarkStaleJobAttempts(ctx context.Context, cutoff time.Time) (int64, error) {
 	var affected int64
 	err := s.db.RunInTx(ctx, &sql.TxOptions{}, func(txCtx context.Context, tx bun.Tx) error {
-		var attemptIDs []string
+		var activeIDs []string
 		now := s.now()
 		if err := tx.NewUpdate().Model((*models.ProviderWriteAttempt)(nil)).
 			Set("status = ?", StatusAmbiguous).
@@ -821,9 +869,30 @@ func (s *Service) MarkStaleJobAttempts(ctx context.Context, cutoff time.Time) (i
 			Where("status = ?", StatusSending).
 			Where("job_id IN (SELECT id FROM jobs WHERE status = ? AND locked_at IS NOT NULL AND locked_at <= ?)", "processing", cutoff.UTC()).
 			Returning("id").
-			Scan(txCtx, &attemptIDs); err != nil {
+			Scan(txCtx, &activeIDs); err != nil {
 			return err
 		}
+		// An in-flight send exists only while its job runs. When saving the
+		// provider's answer failed, the job can finish while the attempt is
+		// still sending, and no lease recovery reaches it. Pending receipts are
+		// excluded: they reconcile through their continuation job.
+		var orphanedIDs []string
+		if err := tx.NewUpdate().Model((*models.ProviderWriteAttempt)(nil)).
+			Set("status = ?", StatusAmbiguous).
+			Set("submission_state = ?", platform.PublishSubmissionUnknown).
+			Set("safe_error_class = ?", "worker_interrupted").
+			Set("completed_at = ?", now).
+			Set("updated_at = ?", now).
+			Where("status = ? AND submission_state <> ?", StatusSending, platform.PublishSubmissionPending).
+			Where("job_id <> '' AND updated_at <= ?", cutoff.UTC()).
+			Where("NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id = provider_write_attempt.job_id AND jobs.status = ?)", "processing").
+			Returning("id").
+			Scan(txCtx, &orphanedIDs); err != nil {
+			return err
+		}
+		attemptIDs := make([]string, 0, len(activeIDs)+len(orphanedIDs))
+		attemptIDs = append(attemptIDs, activeIDs...)
+		attemptIDs = append(attemptIDs, orphanedIDs...)
 		affected = int64(len(attemptIDs))
 		for _, attemptID := range attemptIDs {
 			if err := s.syncDeliveryTx(txCtx, tx, attemptID, false); err != nil {

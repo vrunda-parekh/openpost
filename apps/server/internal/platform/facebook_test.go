@@ -1,13 +1,140 @@
 package platform
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestFacebookBusinessLoginAuthURLUsesConfigurationWithoutClassicScopes(t *testing.T) {
+	adapter := NewFacebookAdapter("app-id", "app-secret", "https://app.example/api/v1/accounts/facebook/callback")
+	adapter.configID = "business-config"
+
+	authURL, _ := adapter.GenerateAuthURL("opaque-state")
+	parsed, err := url.Parse(authURL)
+	require.NoError(t, err)
+	query := parsed.Query()
+	require.Equal(t, "business-config", query.Get("config_id"))
+	require.Equal(t, "true", query.Get("override_default_response_type"))
+	require.Equal(t, "code", query.Get("response_type"))
+	require.Equal(t, "opaque-state", query.Get("state"))
+	require.Equal(t, "app-id", query.Get("client_id"))
+	require.Equal(t, "https://app.example/api/v1/accounts/facebook/callback", query.Get("redirect_uri"))
+	require.Empty(t, query.Get("scope"))
+	require.Empty(t, query.Get("auth_type"))
+}
+
+func TestFacebookClassicLoginAuthURLRetainsExistingScopes(t *testing.T) {
+	adapter := NewFacebookAdapter("app-id", "app-secret", "https://app.example/callback")
+	authURL, _ := adapter.GenerateAuthURL("opaque-state")
+	query := mustParseQuery(t, authURL)
+	require.Equal(t, strings.Join(facebookScopes(), ","), query.Get("scope"))
+	require.Equal(t, "rerequest", query.Get("auth_type"))
+	require.Empty(t, query.Get("config_id"))
+	require.Empty(t, query.Get("override_default_response_type"))
+}
+
+func TestFacebookBusinessLoginExchangeSupportsUserAndSystemUserTokens(t *testing.T) {
+	t.Setenv("META_GRAPH_API_VERSION", "v25.0")
+	for _, tc := range []struct {
+		name         string
+		tokenType    string
+		wantExchange bool
+		wantToken    string
+		wantConnType string
+	}{
+		{name: "user token", tokenType: "USER", wantExchange: true, wantToken: "long-token", wantConnType: "facebook_login"},
+		{name: "system user token", tokenType: "SYSTEM_USER", wantToken: "short-token", wantConnType: "unified_login"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalClient := httpClient
+			t.Cleanup(func() { httpClient = originalClient })
+			exchangeCalls, inspections := 0, 0
+			httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/v25.0/oauth/access_token":
+					exchangeCalls++
+					if exchangeCalls == 1 {
+						return jsonResponse(req, `{"access_token":"short-token","token_type":"bearer","expires_in":3600}`), nil
+					}
+					body, _ := io.ReadAll(req.Body)
+					form, _ := url.ParseQuery(string(body))
+					require.Equal(t, "fb_exchange_token", form.Get("grant_type"))
+					require.Equal(t, "short-token", form.Get("fb_exchange_token"))
+					return jsonResponse(req, `{"access_token":"long-token","token_type":"bearer","expires_in":5184000}`), nil
+				case "/v25.0/debug_token":
+					inspections++
+					require.Equal(t, "short-token", req.URL.Query().Get("input_token"))
+					require.Equal(t, "Bearer app-id|app-secret", req.Header.Get(headerAuthorization))
+					return jsonResponse(req, `{"data":{"app_id":"app-id","is_valid":true,"type":"`+tc.tokenType+`","scopes":["pages_show_list","pages_read_engagement","pages_manage_posts"]}}`), nil
+				case "/v25.0/me/permissions":
+					require.Equal(t, "USER", tc.tokenType)
+					require.Equal(t, "Bearer "+tc.wantToken, req.Header.Get(headerAuthorization))
+					require.Empty(t, req.URL.Query().Get(oauthParamAccessToken))
+					return jsonResponse(req, `{"data":[{"permission":"pages_show_list","status":"granted"},{"permission":"pages_read_engagement","status":"granted"},{"permission":"pages_manage_posts","status":"granted"}]}`), nil
+				default:
+					t.Fatalf("unexpected request %s", req.URL)
+					return nil, nil
+				}
+			})}
+			adapter := NewFacebookAdapter("app-id", "app-secret", "https://app.example/callback")
+			adapter.configID = "config-id"
+			token, err := adapter.ExchangeCode(context.Background(), "auth-code", nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantToken, token.AccessToken)
+			require.Equal(t, tc.wantConnType, token.Extra["connection_type"])
+			require.Equal(t, "pages_show_list pages_read_engagement pages_manage_posts", token.Extra["scope"])
+			require.Equal(t, 1, inspections)
+			if tc.wantExchange {
+				require.Equal(t, 2, exchangeCalls)
+			} else {
+				require.Equal(t, 1, exchangeCalls, "system-user tokens must not be sent through fb_exchange_token")
+			}
+		})
+	}
+}
+
+func TestFacebookBusinessLoginRejectsInvalidAndInsufficientGrants(t *testing.T) {
+	t.Setenv("META_GRAPH_API_VERSION", "v25.0")
+	for _, tc := range []struct {
+		name          string
+		debugResponse string
+		wantError     string
+	}{
+		{name: "wrong app", debugResponse: `{"data":{"app_id":"other","is_valid":true,"type":"SYSTEM_USER"}}`, wantError: "invalid for this app"},
+		{name: "invalid token", debugResponse: `{"data":{"app_id":"app-id","is_valid":false,"type":"SYSTEM_USER"}}`, wantError: "invalid for this app"},
+		{name: "missing publish permission", debugResponse: `{"data":{"app_id":"app-id","is_valid":true,"type":"SYSTEM_USER","scopes":["pages_show_list","pages_read_engagement"]}}`, wantError: "pages_manage_posts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalClient := httpClient
+			t.Cleanup(func() { httpClient = originalClient })
+			httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/v25.0/oauth/access_token":
+					return jsonResponse(req, `{"access_token":"system-token","token_type":"bearer"}`), nil
+				case "/v25.0/debug_token":
+					return jsonResponse(req, tc.debugResponse), nil
+				default:
+					t.Fatalf("unexpected request %s", req.URL)
+					return nil, nil
+				}
+			})}
+			adapter := NewFacebookAdapter("app-id", "do-not-print-this-secret", "https://app.example/callback")
+			adapter.configID = "config-id"
+			token, err := adapter.ExchangeCode(context.Background(), "auth-code", nil)
+			require.ErrorContains(t, err, tc.wantError)
+			require.Nil(t, token)
+			require.NotContains(t, err.Error(), "system-token")
+			require.NotContains(t, err.Error(), "do-not-print-this-secret")
+		})
+	}
+}
 
 func TestFacebookRejectsProviderUploadURLBeforeSendingCredentials(t *testing.T) {
 	originalClient := httpClient

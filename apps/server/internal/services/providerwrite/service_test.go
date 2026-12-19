@@ -66,6 +66,40 @@ func TestAmbiguousWriteIsTerminalWithoutReconciliation(t *testing.T) {
 	require.Empty(t, attempt.SafeErrorCode)
 }
 
+func TestAmbiguousWritePersistsProviderPostIdentityWithoutMarkingDelivered(t *testing.T) {
+	db := newProviderWriteTestDB(t)
+	service := New(db)
+	input := providerWriteTestInput(t, "ambiguous-with-provider-id")
+	input.PublicationID, input.RenditionID, input.AuthorizationID = "post", "rendition", "auth"
+	send := func(_ context.Context, control *Control) (platform.PublishResult, error) {
+		require.NoError(t, control.Begin(platform.PublishResult{ProviderState: "verify_post", RetrySafety: platform.PublishRetryNever}))
+		return platform.PublishResult{
+			ExternalID: "provider-post-123", ExternalURL: "https://social.example/posts/123",
+			ProviderState: "verify_post", RetrySafety: platform.PublishRetryNever,
+		}, fmt.Errorf("provider verification failed after returning post identity")
+	}
+
+	_, err := service.Execute(t.Context(), input, send, nil)
+	require.True(t, IsAmbiguous(err), "unexpected provider write outcome: %T: %v", err, err)
+	attempt := latestProviderWriteAttempt(t, db, input.OperationID)
+	require.Equal(t, StatusAmbiguous, attempt.Status)
+	require.Equal(t, "provider-post-123", attempt.ExternalID)
+	require.Equal(t, "https://social.example/posts/123", attempt.ExternalURL)
+	require.Equal(t, DeliveryManualResolution, deliveryState(attempt), "an uncertain provider outcome must not be reported as delivered")
+
+	var delivery models.ProviderDelivery
+	require.NoError(t, db.NewSelect().Model(&delivery).Where("rendition_id = ?", input.RenditionID).Scan(t.Context()))
+	require.Equal(t, "provider-post-123", delivery.ExternalID)
+	require.Equal(t, "https://social.example/posts/123", delivery.ExternalURL)
+	require.Equal(t, DeliveryManualResolution, delivery.State)
+
+	_, err = service.Execute(t.Context(), input, func(context.Context, *Control) (platform.PublishResult, error) {
+		t.Fatal("ambiguous provider write must not be replayed")
+		return platform.PublishResult{}, nil
+	}, nil)
+	require.True(t, IsAmbiguous(err))
+}
+
 func TestAmbiguousThreadsPublishReplaysDiagnosticsWithoutResending(t *testing.T) {
 	db := newProviderWriteTestDB(t)
 	input := providerWriteTestInput(t, "ambiguous-threads-publish")
@@ -131,6 +165,38 @@ func TestClassifiedRejectionOverridesPendingCheckpoint(t *testing.T) {
 	require.Equal(t, "provider_rejected", attempt.SafeErrorClass)
 	require.Equal(t, "100", attempt.SafeErrorCode)
 	require.Equal(t, http.StatusBadRequest, attempt.ErrorHTTPStatus)
+}
+
+func TestRejectionAfterAPartlyLiveWriteIsNeverRetrySafe(t *testing.T) {
+	db := newProviderWriteTestDB(t)
+	service := New(db)
+	input := providerWriteTestInput(t, "rejected-after-partial-delivery")
+	input.PublicationID, input.RenditionID, input.AuthorizationID = "post", "variant", "auth"
+	sends := 0
+	send := func(_ context.Context, control *Control) (platform.PublishResult, error) {
+		sends++
+		require.NoError(t, control.Begin(platform.PublishResult{ProviderState: "sequence", RetrySafety: platform.PublishRetryNever}))
+		return platform.PublishResult{
+			SubmissionState: platform.PublishSubmissionRejected, ExternalID: "live-part-1",
+			ProviderState: "sequence", RetrySafety: platform.PublishRetryNever,
+		}, &platform.HTTPError{StatusCode: http.StatusBadRequest, Code: "invalid_part"}
+	}
+
+	_, err := service.Execute(t.Context(), input, send, nil)
+	require.Error(t, err)
+	attempt := latestProviderWriteAttempt(t, db, input.OperationID)
+	require.Equal(t, StatusDefiniteFailure, attempt.Status)
+	require.Equal(t, string(platform.PublishRetryNever), attempt.RetrySafety)
+	require.Equal(t, "live-part-1", attempt.ExternalID)
+	var delivery models.ProviderDelivery
+	require.NoError(t, db.NewSelect().Model(&delivery).Where("rendition_id = ?", input.RenditionID).Scan(t.Context()))
+	require.Equal(t, DeliveryRejected, delivery.State)
+	require.Equal(t, "live-part-1", delivery.ExternalID)
+	require.Equal(t, RecoveryNone, DeliveryRecoveryAction(delivery))
+
+	_, err = service.Execute(t.Context(), input, send, nil)
+	require.Error(t, err)
+	require.Equal(t, 1, sends, "a partly live write must not be sent again")
 }
 
 func TestTikTokLimitsReceiptRetainsOnlyKnownReasons(t *testing.T) {

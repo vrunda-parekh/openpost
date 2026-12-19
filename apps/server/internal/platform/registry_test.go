@@ -73,6 +73,18 @@ func TestBuildAdapterRegistryAcceptsBuiltinCredentialProviders(t *testing.T) {
 	}
 }
 
+func TestBuildFacebookAdapterUsesConfiguredBusinessLoginID(t *testing.T) {
+	adapters, _, err := BuildAdapterRegistry([]AppConfig{{
+		Provider: "facebook", ClientID: "app-id", ClientSecret: "app-secret", ConfigID: "business-config",
+	}}, RegistryOptions{})
+	require.NoError(t, err)
+	adapter, ok := adapters["facebook"].(*FacebookAdapter)
+	require.True(t, ok)
+	require.Equal(t, "business-config", adapter.configID)
+	authURL, _ := adapter.GenerateAuthURL("state")
+	require.Equal(t, "business-config", mustParseQuery(t, authURL).Get("config_id"))
+}
+
 func TestBuildAdapterRegistryTikTokDisplayAPIToggle(t *testing.T) {
 	t.Parallel()
 
