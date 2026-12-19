@@ -183,8 +183,6 @@ func TestZernioNetworkFormats(t *testing.T) {
 		want    bool
 	}{
 		{"slack", nil, true}, {"slack", []MediaItem{photo}, false},
-		{"snapchat", []MediaItem{portrait}, true}, {"snapchat", []MediaItem{photo}, false},
-		{"snapchat", []MediaItem{video}, true}, {"snapchat", []MediaItem{short}, false},
 	} {
 		r := ResolveZernio(tc.network, ResolveInput{Segments: []ResolveSegment{{Body: "Orchard", Media: tc.media}}})
 		require.Equal(t, tc.want, r.Compatible, "%s %+v", tc.network, r.Issues)
@@ -255,6 +253,10 @@ func TestZernioVideoSizeAndConsent(t *testing.T) {
 		require.False(t, ResolveZernio("tiktok", input).Compatible, field)
 		input.Settings[field] = true
 	}
+	delete(input.Settings, "content_preview_confirmed")
+	issues := ResolveZernio("tiktok", input).Issues
+	require.Len(t, issues, 1)
+	require.Equal(t, `Confirm "I previewed this post"`, issues[0].Message)
 }
 
 func TestZernioJoinsOnlySharedSourceSegments(t *testing.T) {

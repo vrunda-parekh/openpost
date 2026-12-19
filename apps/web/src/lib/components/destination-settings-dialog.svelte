@@ -56,6 +56,7 @@
 
 	interface Props {
 		open?: boolean;
+		initialSetting?: string;
 		account: SocialAccount | null;
 		settings: SettingDefinition[];
 		values: DestinationSettings;
@@ -101,6 +102,7 @@
 
 	let {
 		open = $bindable(false),
+		initialSetting,
 		account,
 		settings,
 		values,
@@ -535,6 +537,19 @@
 
 <Dialog.Root bind:open>
 	<Dialog.Content
+		onOpenAutoFocus={(event) => {
+			if (!initialSetting) return;
+			const field = document.getElementById(`destination-setting-${initialSetting}`);
+			if (!field) return;
+			event.preventDefault();
+			field.focus({ preventScroll: true });
+			field.scrollIntoView({
+				block: 'center',
+				behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
+					? 'instant'
+					: 'smooth'
+			});
+		}}
 		mobileLayout="fullscreen"
 		class="flex flex-col gap-0 overflow-clip p-0 sm:max-h-[85vh] sm:max-w-xl sm:rounded-lg"
 	>
@@ -687,6 +702,19 @@
 									<p class="mt-1 text-xs text-muted-foreground">
 										{setting.unavailable_reason}
 									</p>
+									{#if setting.key === 'privacy_level' && account?.publishing_backend === 'zernio' && onRetry}
+										<Button
+											type="button"
+											class="mt-2"
+											variant="outline"
+											size="sm"
+											onclick={onRetry}
+											disabled={optionsLoading}
+										>
+											<ThemeIcon role="refresh" class="size-3.5" />
+											{m.common_retry()}
+										</Button>
+									{/if}
 									{#if hasVisibleValue(setting, values)}
 										<code class="mt-2 block rounded-md bg-muted px-2 py-1 text-xs break-all">
 											{valueAsString(setting.key)}
@@ -856,7 +884,9 @@
 											id="destination-setting-{setting.key}"
 											ariaLabel={settingLabel(setting)}
 											value={effectiveSelectValue}
-											placeholder={m.compose_choose_setting({ setting: settingLabel(setting) })}
+											placeholder={setting.key === 'privacy_level'
+												? m.preview_choose_one()
+												: m.compose_choose_setting({ setting: settingLabel(setting) })}
 											disabled={Boolean(setting.unavailable_reason)}
 											onValueChange={(value) =>
 												onChange(setting.key, value === '__none__' ? '' : value)}

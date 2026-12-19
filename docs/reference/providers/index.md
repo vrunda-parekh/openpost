@@ -51,13 +51,12 @@ If connection or publishing fails, use [Provider Troubleshooting](troubleshootin
 
 You need a [Zernio account](https://zernio.link/rodrigo-dias) (affiliate link) to create a key.
 
-The tables on this page describe direct connections. On Hosted and self-hosted instances, an instance admin can configure [one Zernio key](../configuration/environment-variables.md#zernio-publishing), a profile and allowed networks for a workspace they administer. Members with connection rights choose **Continue with Zernio** and authorize the destination in their browser. The OpenPost server verifies the sign-in with Zernio. The account keeps its network name and reports `publishing_backend: "zernio"`. Each destination uses the matching connection for delivery. OpenPost records success after Zernio confirms that destination.
+The tables on this page describe direct connections. On Hosted and self-hosted instances, a workspace admin can configure [one Zernio key](../configuration/environment-variables.md#zernio-publishing), a profile and allowed networks for a workspace they administer. Members with connection rights choose **Continue with Zernio** and authorize the destination in their browser. The OpenPost server verifies the sign-in with Zernio. The account keeps its network name and reports `publishing_backend: "zernio"`. Each destination uses the matching connection for delivery. OpenPost records success after Zernio confirms that destination.
 
 - Facebook Pages, Threads, LinkedIn, X, Google Business and Discord support text or a single JPEG or PNG. Existing Bluesky and Telegram connections have the same limits. Use direct connections for new Bluesky and Telegram accounts.
 - Instagram and Pinterest require one image. Pinterest also requires a board ID.
 - YouTube and TikTok require one MP4 and an explicit audience or visibility choice.
 - Slack supports channel text through Zernio or a [direct bot connection](https://openpo.st/docs/self-hosting/integrations/slack).
-- Existing Snapchat connections support Saved Story photos and Spotlight videos on eligible Public Profiles. Snap currently blocks new Zernio connections.
 - WhatsApp Business supports message replies only, within the 24-hour service window.
 
 OpenPost uploads files directly. Analytics, comments, reviews and messages are opt-in per account. Post imports require a supported direct connection and include only posts published after you enable imports. See [Zernio setup and format limits](https://openpo.st/docs/self-hosting/integrations/zernio).

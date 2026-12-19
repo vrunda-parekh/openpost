@@ -4,6 +4,82 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [9.19.0] - 2026-12-17
+
+### Added
+
+- People with a private OpenPost Hosted signup link can choose a plan and create an account while public registration stays on the waitlist.
+
+## [9.18.0] - 2026-12-17
+
+### Fixed
+
+- Scheduled posts keep temporary attachments when a file is reused or another destination fails. Interrupted upload retries can no longer delete a video awaiting analysis.
+- Uploading the same file again repairs a missing copy. If a file is missing or in Trash at publish time, OpenPost explains how to upload or restore it.
+
+### Added
+
+- Self-hosted users can send feedback to the OpenPost team on Discord by default. The form names the recipient, lets you skip the screenshot and shows exactly what you attach. Existing custom destinations and explicit opt-outs still apply.
+
+## [9.17.0] - 2026-12-16
+
+### Removed
+
+- Snapchat is no longer a publishing destination. Zernio no longer offers organic Snapchat posting, so existing Snapchat connections could not publish.
+
+### Fixed
+
+- Required confirmation checkboxes, such as TikTok's preview and consent boxes, now say `Confirm "I previewed this post"` instead of the ungrammatical "I previewed this post is required".
+- `openpost post create` no longer sends TikTok's direct-connection posting method and Only me audience to Zernio TikTok accounts. Zernio has no posting-method choice and offers audiences per creator and media type, so the CLI now sends only the audience you pass with `--tiktok-privacy`.
+- Instagram direct messages through Zernio sync again. Some conversation times use an offset without a colon (`+0000`), and OpenPost rejected the whole page.
+- Analytics still waiting for the provider's first measurement now say so, instead of reporting a failed collection.
+
+### Changed
+
+- Zernio Pinterest accounts now pick a board from a list in the composer instead of typing its numeric ID. The API still takes the numeric `board_id`.
+- New accounts start with Analytics and Inbox activity on where the network supports them, so they fill without a trip to account settings. Direct messages and Grow stay opt-in. Directly connected X accounts start with everything off, because their reads spend the workspace's X budget. Existing accounts keep their current choices.
+- Workspace admins can now set up Zernio with their own API key from **Accounts → Set up Zernio**, including on OpenPost Hosted. Instance admin access is no longer required. The same applies to connecting a Slack bot.
+
+## [9.16.0] - 2026-12-15
+
+### Added
+
+- AI decision models now support typed yes/no, choice, and rubric evaluations in one request through OpenRouter `/api/v1/decisions` or an OpenAI-compatible gateway, with `OPENPOST_DECISION_MODEL` settings, shared usage accounting, and Hosted zero-retention routing enforcement.
+- Choose Check draft in the composer to catch placeholders and, when AI decisions are enabled, missing attachments, promised comments and wording your voice profile avoids. Warnings take you to the relevant field and never block scheduling.
+- Route comments, feed items and releases by intent with AI Router. Set confidence thresholds, send uncertain comments to Inbox and inspect each decision in Runs.
+- Workspace admins can opt in to labels for new public comments. Filter Inbox by reply needs, questions, support, leads or suspected spam. Dismiss labels without changing read status or hiding comments.
+- Repost rules and per-post schedules can skip time-sensitive wording before removing or creating a repost. Analytics lets editors check the wording of a published post and still repurpose it manually.
+- Focus Zooms in the Video Editor: spring-smoothed zooms aimed by clicking or dragging on the preview, with Gentle, Smooth, Quick and Instant presets, a timeline strip for dragging and trimming each zoom, and exports that keep screen detail by decoding zoomed clips up to native 4K.
+- Find activity suggests zoom moments from a screen recording's own pixels, Auto-zoom clicks turns cursor clicks into smooth zooms, and Follow cursor tracking keeps a zoom on the pointer between clicks. Every suggestion is reviewed before it applies.
+- Demo layouts reframe a recording for portrait or square destinations: six presets including Screen + camera and Portrait focus, camera shrink during zooms, and Follow focus when switching aspect ratios.
+- Pointer tools import Cap or OpenPost cursor sidecars, smooth cursor motion with click rings, and scale the pointer up to 3×, with an honest notice when the recording already shows its own cursor.
+- Arrow, Highlight box and Spotlight callouts in Shapes, dimming everything outside the spotlight cutout.
+
+### Changed
+
+- When a decision model is configured, Post Builder checks drafts against your facts and direction. Draft suggestions check saved references and voice rules, and meme suggestions check caption order.
+
+### Fixed
+
+- TikTok posts through Zernio now show only the audiences available for the selected account and format. If a saved audience is no longer available, OpenPost asks you to choose another before publishing.
+
+## [9.15.0] - 2026-12-14
+
+### Added
+
+- Publish TikTok photo posts and carousels (1–35 JPEG, PNG, or WebP images) through Zernio alongside MP4 video, with photo titles, cover selection, auto-add music, and the same audience, commercial disclosure, and confirmation controls.
+- Publish carousels, multi-image posts, Stories, Reels, videos, GIFs, and LinkedIn documents through Zernio across Instagram, Facebook, LinkedIn, X, Threads, Bluesky, Pinterest, Discord, and Telegram.
+- Publish threads on X, Threads, and Bluesky through Zernio. Each post keeps its own text, media, and alt text, and the whole thread is sent in one request so it never publishes halfway.
+
+### Fixed
+
+- Clients reviewing a post see the account's alias, or its @username when it has none, instead of its internal slug. Delivery history uses the same name.
+- Sending one post for review preselects the client when the workspace has exactly one.
+- The Schedule dialog says a date and time are still needed instead of leaving Schedule disabled without a reason.
+- Post previews follow the interface language, including timestamps, engagement counts, actions and empty-media hints.
+- Remove extra outer padding around the composer preview pane and revert thread posts to the clean hover drag handle without numbered badges.
+- Fix variable-height thread reordering glitches and oscillation when dragging posts in the composer.
+
 ## [9.14.0] - 2026-12-14
 
 ### Changed

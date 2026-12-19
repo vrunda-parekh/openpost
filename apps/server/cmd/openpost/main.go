@@ -48,12 +48,15 @@ import (
 	accountpreflightservice "github.com/openpost/backend/internal/services/accountpreflight"
 	"github.com/openpost/backend/internal/services/accountprovisioning"
 	"github.com/openpost/backend/internal/services/aiprompts"
+	"github.com/openpost/backend/internal/services/aiusage"
 	analyticsservice "github.com/openpost/backend/internal/services/analytics"
 	"github.com/openpost/backend/internal/services/apitokens"
 	"github.com/openpost/backend/internal/services/auth"
 	"github.com/openpost/backend/internal/services/billing"
 	"github.com/openpost/backend/internal/services/botingress"
 	cliauth "github.com/openpost/backend/internal/services/cli_auth"
+	"github.com/openpost/backend/internal/services/contentfreshness"
+	"github.com/openpost/backend/internal/services/contentreview"
 	"github.com/openpost/backend/internal/services/crypto"
 	"github.com/openpost/backend/internal/services/discordpresence"
 	"github.com/openpost/backend/internal/services/emailchange"
@@ -93,6 +96,7 @@ import (
 	"github.com/openpost/backend/internal/services/proxyauth"
 	"github.com/openpost/backend/internal/services/publicationbuilder"
 	"github.com/openpost/backend/internal/services/publicationdiscovery"
+	"github.com/openpost/backend/internal/services/publicationpreflight"
 	"github.com/openpost/backend/internal/services/publicurl"
 	"github.com/openpost/backend/internal/services/publisher"
 	"github.com/openpost/backend/internal/services/publishingconnections"
@@ -714,7 +718,10 @@ func main() {
 	profileHandler := handlers.NewProfileHandler(db, authenticator, storage)
 
 	var imageGenerator ai.Generator
-	var decisionGenerator ai.Decider
+	var decisionGenerator interface {
+		ai.Decider
+		ai.Evaluator
+	}
 	var contentGenerator ai.Generator
 	if cfg.AIAPIKey != "" {
 		imageConfig, contentConfig := openRouterConfigs(cfg)
@@ -726,14 +733,27 @@ func main() {
 		if err != nil {
 			fatalfWithDiagnostics(diagnosticsReporter, "failed to initialize OpenRouter text generator: %v", err)
 		}
-		decisionConfig := contentConfig
-		decisionConfig.Provider = "typesafe"
-		decisionGenerator, err = ai.NewOpenRouter(decisionConfig)
-		if err != nil {
-			fatalfWithDiagnostics(diagnosticsReporter, "failed to initialize workflow decisions: %v", err)
+		if decisionConfig, enabled := openRouterDecisionConfig(cfg); enabled {
+			decisions, err := ai.NewOpenRouter(decisionConfig)
+			if err != nil {
+				fatalfWithDiagnostics(diagnosticsReporter, "failed to initialize AI decisions: %v", err)
+			}
+			decisionGenerator = decisions
+			engagementService.SetCommentTriage(decisions, cfg.EffectiveDecisionModel())
+			log.Printf(
+				"AI decisions enabled with model %s provider %s zero_data_retention=%t",
+				cfg.EffectiveDecisionModel(),
+				decisionConfig.Provider,
+				decisionConfig.RequireZDR,
+			)
 		}
 	}
 
+	evaluator, _ := decisionGenerator.(ai.Evaluator)
+	contentChecks := contentreview.Checker{Evaluator: evaluator, Model: cfg.EffectiveDecisionModel(), Usage: aiusage.NewService(db)}
+	freshness := contentfreshness.NewService(db, evaluator, cfg.EffectiveDecisionModel())
+	analyticsService.SetFreshness(freshness)
+	repostService.SetFreshness(freshness)
 	var imageCaptioner imagecaption.Captioner
 	var postBuilder postgeneration.Builder
 	if imageGenerator != nil {
@@ -749,10 +769,12 @@ func main() {
 		)
 	}
 	if contentGenerator != nil {
-		postBuilder, err = postgeneration.New(contentGenerator, cfg.TextGenerationModel, aiPromptService)
+		posts, err := postgeneration.New(contentGenerator, cfg.TextGenerationModel, aiPromptService)
 		if err != nil {
 			fatalfWithDiagnostics(diagnosticsReporter, "failed to initialize AI post builder: %v", err)
 		}
+		posts.SetContentReview(contentChecks)
+		postBuilder = posts
 		log.Printf(
 			"AI post builder enabled with model %s provider %s zero_data_retention=%t",
 			cfg.TextGenerationModel,
@@ -776,7 +798,7 @@ func main() {
 		if err != nil {
 			fatalfWithDiagnostics(diagnosticsReporter, "failed to initialize public source loader: %v", err)
 		}
-		publicationBuilderService, err = publicationbuilder.New(contentGenerator, publicationbuilder.Config{Model: cfg.TextGenerationModel, Timeout: publicationBuilderTimeout, Decider: decisionGenerator, DecisionModel: cfg.WorkflowDecisionModel})
+		publicationBuilderService, err = publicationbuilder.New(contentGenerator, publicationbuilder.Config{Model: cfg.TextGenerationModel, Timeout: publicationBuilderTimeout, Decisions: contentChecks})
 		if err != nil {
 			fatalfWithDiagnostics(diagnosticsReporter, "failed to initialize publication builder: %v", err)
 		}
@@ -818,11 +840,13 @@ func main() {
 			fatalfWithDiagnostics(diagnosticsReporter, "failed to initialize built-in meme catalog: %v", err)
 		}
 		if contentGenerator != nil {
-			memeSuggester, err = memegeneration.New(contentGenerator, cfg.MemeGenerationModel)
+			memeService, err := memegeneration.New(contentGenerator, cfg.MemeGenerationModel)
 			if err != nil {
 				fatalfWithDiagnostics(diagnosticsReporter, "failed to initialize AI meme suggestions: %v", err)
 			}
-			memeSuggester.(*memegeneration.Service).SetTemplateProvider(memeProvider)
+			memeService.SetTemplateProvider(memeProvider)
+			memeService.SetContentReview(contentChecks)
+			memeSuggester = memeService
 			log.Printf("AI meme suggestions enabled with model %s", cfg.MemeGenerationModel)
 		}
 		log.Printf("Meme generator enabled with renderer %s", memeProvider.Key())
@@ -837,29 +861,29 @@ func main() {
 		publicationBuilderApplication.SetVisualRenderer(templateRenderer)
 	}
 
-	var feedbackDestination feedback.Destination
-	if cfg.FeedbackEnabled {
-		if strings.TrimSpace(cfg.FeedbackRecipient) == "" {
-			fatalWithDiagnostics(diagnosticsReporter, "OPENPOST_FEEDBACK_RECIPIENT is required when feedback is enabled")
-		}
-		feedbackDestination, err = feedback.NewDiscordDestination(cfg.FeedbackDestinationURL)
-		if err != nil {
-			fatalfWithDiagnostics(diagnosticsReporter, "feedback destination configuration is invalid: %v", err)
-		}
-	}
-	feedbackService := feedback.NewService(db, feedback.Config{
+	feedbackService, err := feedback.NewConfiguredService(db, feedback.Config{
 		Enabled:    cfg.FeedbackEnabled,
+		Hosted:     cfg.Edition == config.EditionCloud,
 		Recipient:  cfg.FeedbackRecipient,
 		SupportURL: cfg.FeedbackSupportURL,
 		AppVersion: version,
-	}, feedbackDestination)
+	}, cfg.FeedbackDestinationURL)
+	if err != nil {
+		if cfg.Edition == config.EditionCloud {
+			fatalfWithDiagnostics(diagnosticsReporter, "feedback destination configuration is invalid: %v", err)
+		}
+		// Incomplete settings could be saved when feedback defaulted to off.
+		// Keep the instance usable without sending reports to another recipient.
+		log.Printf("In-app feedback disabled: %v", err)
+		feedbackService = feedback.NewService(db, feedback.Config{SupportURL: cfg.FeedbackSupportURL, AppVersion: version}, nil)
+	}
 
 	organizationOwnershipService := organizationownership.NewService(db, notificationService, identityService)
 	workflowService := workflows.NewService(db, nil, tokenEncryptor)
 	workflowService.SetTelemetry(telemetryRecorder)
 	workflowService.SetAI(contentGenerator, cfg.TextGenerationModel)
 	workflowService.SetAILimits(cfg.WorkflowsAIEnabled, cfg.WorkflowsAIMonthlyCalls)
-	workflowService.SetDecisionAI(decisionGenerator, cfg.WorkflowDecisionModel)
+	workflowService.SetDecisionAI(decisionGenerator, cfg.EffectiveDecisionModel())
 	features := accountfeatures.NewService(db, providers, &accountfeatures.EntitlementPlanPolicy{Entitlements: entitlementService})
 	if telegramConnectionService != nil {
 		features.SetAnalyticsSource(capabilities.ProviderTelegram, telegramConnectionService)
@@ -877,6 +901,8 @@ func main() {
 	linkConfig.Plans = entitlementService
 	linkConfig.StopSharedIssuance = cfg.LinkStopIssuance
 	publicationDeps := apiroutes.RouteDeps{
+		PublicationPreflight: publicationpreflight.New(db, decisionGenerator, cfg.EffectiveDecisionModel()),
+		TokenEncryptor:       tokenEncryptor, Zernio: cfg.Zernio,
 		TrackedLinks: linkConfig,
 		DB:           db, Authenticator: authenticator, Entitlement: entitlementService,
 		MediaStorage: storage, Providers: providers, TokenSource: tokenManager,
@@ -937,6 +963,7 @@ func main() {
 			newLaneWorker(jobregistry.LaneInboxSend),
 			newLaneWorker(jobregistry.LanePlanning),
 			newLaneWorker(jobregistry.LaneMediaVerify),
+			newLaneWorker(jobregistry.LaneCommentTriage),
 		}
 		for _, laneWorker := range append(inboxWorkers{worker}, laneWorkers...) {
 			if err := laneWorker.ValidateExecutors(); err != nil {
@@ -1058,6 +1085,7 @@ func main() {
 		githubStarsService := githubstars.NewService(githubstars.Options{})
 		var registrationWaitlist *waitlist.Service
 		if cfg.HostedWaitlistEnabled {
+			waitlistService.SetSignupLinkHash(cfg.HostedSignupLinkHash)
 			registrationWaitlist = waitlistService
 		}
 		apiroutes.RegisterHumaRoutes(api, apiroutes.RouteDeps{

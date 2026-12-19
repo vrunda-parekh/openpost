@@ -27,7 +27,6 @@ const (
 	ProviderBluesky        = "bluesky"
 	ProviderDevNull        = "devnull"
 	ProviderSlack          = "slack"
-	ProviderSnapchat       = "snapchat"
 	ProviderWhatsApp       = "whatsapp"
 	ProviderDiscord        = "discord"
 	ProviderFacebook       = "facebook"
@@ -562,8 +561,6 @@ func buildCatalog() []Capability {
 		defaultQueued(Capability{Provider: ProviderTelegram, Profile: models.ContentProfileShortVideo, Label: "Telegram video", TextLimit: 1024, Media: telegramMedia, Settings: telegramSettings()}),
 
 		defaultQueued(Capability{Provider: ProviderSlack, Profile: models.ContentProfileShortText, Label: "Slack channel message", TextLimit: providerlimits.SlackTextLimit, Media: text, MediaShapes: []string{MediaShapeText, MediaShapeLink}}),
-		defaultQueued(Capability{Provider: ProviderSnapchat, Profile: models.ContentProfileImagePost, Label: "Snapchat Saved Story", TextLimit: 45, Media: MediaConstraint{MinCount: 1, MaxCount: 1, AllowedMIMEs: []string{"image/jpeg", "image/png"}, MaxSizeBytes: providerlimits.ZernioImageMaxBytes, AspectRatios: []string{"9:16"}}}),
-		defaultQueued(Capability{Provider: ProviderSnapchat, Profile: models.ContentProfileShortVideo, Label: "Snapchat Spotlight", TextLimit: 160, Media: MediaConstraint{MinCount: 1, MaxCount: 1, AllowedMIMEs: []string{"video/mp4"}, MaxSizeBytes: providerlimits.ZernioVideoMaxBytes, MinWidth: 540, MinHeight: 960, MaxDurationSeconds: 60, AspectRatios: []string{"9:16"}}}),
 		defaultQueued(Capability{Provider: ProviderDiscord, Profile: models.ContentProfileShortText, Label: "Discord message", TextLimit: providerlimits.DiscordMessageMaxRunes, Media: text, MediaShapes: []string{MediaShapeText, MediaShapeLink}, Settings: discordSettings()}),
 		defaultQueued(Capability{Provider: ProviderDiscord, Profile: models.ContentProfileImagePost, Label: "Discord attachment", TextLimit: providerlimits.DiscordMessageMaxRunes, Media: MediaConstraint{MinCount: 1, MaxCount: providerlimits.DiscordAttachmentMaxCount, AllowedMIMEs: []string{"image/jpeg", "image/png", "image/webp", "image/gif"}, MaxSizeBytes: providerlimits.DiscordAttachmentMaxBytes}, Settings: discordSettings()}),
 		defaultQueued(Capability{Provider: ProviderDiscord, Profile: models.ContentProfileShortVideo, Label: "Discord video", TextLimit: providerlimits.DiscordMessageMaxRunes, Media: discordVideo, Settings: discordSettings()}),
@@ -571,14 +568,17 @@ func buildCatalog() []Capability {
 	}
 }
 
+// A required checkbox label states what the person confirms, so it reads as an
+// instruction rather than as a field name.
+func requiredSettingMessage(field SettingDefinition) string {
+	if field.Type == "boolean" {
+		return fmt.Sprintf("Confirm %q", field.Label)
+	}
+	return fmt.Sprintf("%s is required", field.Label)
+}
+
 //nolint:gocyclo
 func outputProfileFor(provider, profile string, media MediaConstraint) string {
-	if provider == ProviderSnapchat {
-		if profile == models.ContentProfileShortVideo {
-			return "snapchat.spotlight"
-		}
-		return "snapchat.saved_story"
-	}
 	suffix := "post"
 	switch profile {
 	case models.ContentProfileThread:
@@ -1030,7 +1030,7 @@ var providerDisplayNames = map[string]string{
 	ProviderBluesky:        "Bluesky",
 	ProviderDevNull:        "dev/null",
 	ProviderThreads:        "Threads",
-	ProviderSlack:          "Slack", ProviderSnapchat: "Snapchat", ProviderWhatsApp: "WhatsApp",
+	ProviderSlack:          "Slack", ProviderWhatsApp: "WhatsApp",
 	ProviderDiscord: "Discord",
 }
 
@@ -1884,7 +1884,7 @@ func ValidateMediaSettings(provider, outputProfile, fallbackProfile string, medi
 	for _, field := range active {
 		value := settingsValue(settings, field.Key)
 		if field.Required && settingDependenciesMet(field, settings, 1) && (value == "" || (field.Type == "boolean" && !settingBooleanValue(settings, field.Key))) {
-			issues = append(issues, settingValidationIssue(capability, field, "setting_required", fmt.Sprintf("%s is required", field.Label)))
+			issues = append(issues, settingValidationIssue(capability, field, "setting_required", requiredSettingMessage(field)))
 			continue
 		}
 		if value == "" || (field.Type == "boolean" && !settingBooleanValue(settings, field.Key)) {
@@ -1989,7 +1989,7 @@ func validateTitleDescriptionSettings(capability Capability, title, description 
 		}
 		if value == "" {
 			if field.Required && !requiredByContent {
-				issues = append(issues, settingValidationIssue(capability, field, "setting_required", fmt.Sprintf("%s is required", field.Label)))
+				issues = append(issues, settingValidationIssue(capability, field, "setting_required", requiredSettingMessage(field)))
 			}
 			continue
 		}
@@ -2053,7 +2053,7 @@ func validateCapability(capability Capability, body, title, description string, 
 		}
 		value := settingsValue(settings, field.Key)
 		if field.Required && settingDependenciesMet(field, settings, len(media)) && (value == "" || (field.Type == "boolean" && !settingBooleanValue(settings, field.Key))) {
-			issues = append(issues, settingValidationIssue(capability, field, "setting_required", fmt.Sprintf("%s is required", field.Label)))
+			issues = append(issues, settingValidationIssue(capability, field, "setting_required", requiredSettingMessage(field)))
 			continue
 		}
 		if value == "" || (field.Type == "boolean" && !settingBooleanValue(settings, field.Key)) {

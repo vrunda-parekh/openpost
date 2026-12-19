@@ -53,7 +53,9 @@ import (
 	"github.com/openpost/backend/internal/services/providerreadiness"
 	"github.com/openpost/backend/internal/services/publicationbuilder"
 	"github.com/openpost/backend/internal/services/publicationdiscovery"
+	"github.com/openpost/backend/internal/services/publicationpreflight"
 	"github.com/openpost/backend/internal/services/publicurl"
+	"github.com/openpost/backend/internal/services/publishingconnections"
 	"github.com/openpost/backend/internal/services/ratelimit"
 	repostservice "github.com/openpost/backend/internal/services/reposts"
 	"github.com/openpost/backend/internal/services/repurpose"
@@ -68,6 +70,7 @@ import (
 )
 
 type RouteDeps struct {
+	PublicationPreflight         *publicationpreflight.Service
 	PublicationHandlers          *PublicationHandlers
 	AccountFeatures              *accountfeatures.Service
 	ImageGeneration              *imagegeneration.Service
@@ -324,6 +327,7 @@ func RegisterHumaRoutes(api huma.API, deps RouteDeps) {
 	handlers.NewProviderReadinessHandler(deps.DB, deps.Authenticator, deps.ProviderReadinessService, deps.Providers).RegisterRoutes(api)
 	handlers.NewProviderReadinessAdminHandler(deps.DB, deps.Authenticator, deps.ProviderReadinessService).RegisterRoutes(api)
 	destinationOptionsHandler := handlers.NewDestinationOptionsHandler(deps.DB, deps.Authenticator, deps.Providers, deps.TokenSource)
+	destinationOptionsHandler.ConnectionOptions = publishingconnections.NewOptionsResolver(deps.DB, deps.TokenEncryptor, deps.Zernio)
 	providerRegistrars = append(providerRegistrars, destinationOptionsHandler.SetProvider)
 	if deps.TelegramService != nil {
 		destinationOptionsHandler.SetTelegramChatOptions(deps.TelegramService)
@@ -441,6 +445,7 @@ func RegisterHumaRoutes(api huma.API, deps RouteDeps) {
 
 	handlers.NewJobHandler(deps.DB, deps.Authenticator).RegisterRoutes(api)
 	handlers.NewFeedbackHandler(deps.FeedbackService, deps.Authenticator).RegisterRoutes(api)
+	handlers.RegisterFeedbackReceiver(api, deps.FeedbackService, ratelimit.NewShared(deps.DB))
 	handlers.NewDiagnosticsHandler(deps.DiagnosticsReporter, deps.Authenticator).RegisterRoutes(api)
 	handlers.NewIngestHandler(deps.DiagnosticsIngester).RegisterRoutes(api)
 
@@ -671,12 +676,16 @@ func NewPublicationHandlers(deps RouteDeps) *PublicationHandlers {
 	capabilityResolverHandler.SetProviderReadiness(deps.ProviderReadinessService)
 	capabilityResolverHandler.SetConnectorRegistry(deps.ConnectorRegistry, deps.ConnectorStore)
 	publicationHandler := handlers.NewPublicationHandler(deps.DB, deps.Authenticator, deps.Entitlement)
+	limits := publishingconnections.NewCapabilityResolver(deps.DB, deps.TokenEncryptor, deps.Zernio)
+	capabilityResolverHandler.ConnectionCapabilities = limits
+	publicationHandler.ConnectionCapabilities = limits
 	publicationHandler.SetTextCardStorage(deps.MediaStorage)
 	publicationHandler.SetCapabilityDependencies(deps.Providers, deps.TokenSource)
 	publicationHandler.SetConnectorRegistry(deps.ConnectorRegistry)
 	publicationHandler.SetPublicMediaVerifier(deps.PublicMediaVerifier)
 	publicationHandler.SetRepostService(deps.RepostService)
 	publicationHandler.SetProviderReadiness(deps.ProviderReadinessService)
+	publicationHandler.SetPreflight(deps.PublicationPreflight)
 	publicationHandler.SetTelemetry(deps.Telemetry)
 	publicationHandler.SetNotificationService(deps.NotificationService)
 	publicationBuildHandler := handlers.NewPublicationBuildHandler(deps.DB, deps.Authenticator, deps.PublicationBuilder)

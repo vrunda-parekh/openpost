@@ -57,6 +57,7 @@ type Config struct {
 	ProxyAuthWorkspaceName                   string
 	DisableRegistrations                     bool
 	HostedWaitlistEnabled                    bool
+	HostedSignupLinkHash                     string
 	OAuthDCR                                 bool
 	MCPMode                                  string
 	PublicProfilesEnabled                    bool
@@ -82,6 +83,11 @@ type Config struct {
 	FalAPIKey                                string
 	ContentAIProvider                        string
 	ContentAIRequireZDR                      bool
+	DecisionAIEnabled                        bool
+	DecisionModel                            string
+	DecisionAIProvider                       string
+	DecisionAIRequireZDR                     bool
+	decisionAIRequireZDRSet                  bool
 	ImageCaptionModel                        string
 	ImageCaptionProvider                     string
 	ImageCaptionRequireZDR                   bool
@@ -277,6 +283,7 @@ func Load() *Config {
 		// Self-hosted registration closes after the first account unless the
 		// operator sets false; Hosted admission is governed by the waitlist.
 		DisableRegistrations:    getEnvBoolWithAliases(edition != EditionCloud, "OPENPOST_DISABLE_REGISTRATIONS"),
+		HostedSignupLinkHash:    getEnvDefault("OPENPOST_HOSTED_SIGNUP_LINK_SHA256", ""),
 		HostedWaitlistEnabled:   edition == EditionCloud && getEnvBoolWithAliases(true, "OPENPOST_HOSTED_WAITLIST_ENABLED"),
 		OAuthDCR:                getEnvBoolWithAliases(false, "OPENPOST_OAUTH_DYNAMIC_REGISTRATION_ENABLED"),
 		MCPMode:                 getEnvEnum("OPENPOST_MCP_MODE", MCPModeDirect, MCPModeDirect, MCPModeSearch, MCPModeBoth),
@@ -299,10 +306,15 @@ func Load() *Config {
 		FalAPIKey:               strings.TrimSpace(getEnvDefault("FAL_KEY", "")),
 		ContentAIProvider:       strings.TrimSpace(getEnvWithFallbacks("OPENPOST_CONTENT_AI_PROVIDER", "", "OPENPOST_IMAGE_CAPTION_PROVIDER")),
 		ContentAIRequireZDR:     getEnvBoolWithAliases(false, "OPENPOST_CONTENT_AI_REQUIRE_ZDR", "OPENPOST_IMAGE_CAPTION_REQUIRE_ZDR"),
+		DecisionAIEnabled:       getEnvBoolWithAliases(true, "OPENPOST_DECISION_AI_ENABLED"),
+		DecisionModel:           strings.TrimSpace(getEnvWithFallbacks("OPENPOST_DECISION_MODEL", "typesafe/jev-1.13", "OPENPOST_WORKFLOW_DECISION_MODEL")),
+		DecisionAIProvider:      strings.TrimSpace(getEnvDefault("OPENPOST_DECISION_AI_PROVIDER", "")),
+		DecisionAIRequireZDR:    getEnvBoolWithAliases(false, "OPENPOST_DECISION_AI_REQUIRE_ZDR", "OPENPOST_CONTENT_AI_REQUIRE_ZDR", "OPENPOST_IMAGE_CAPTION_REQUIRE_ZDR"),
+		decisionAIRequireZDRSet: isEnvSet("OPENPOST_DECISION_AI_REQUIRE_ZDR"),
 		ImageCaptionModel:       strings.TrimSpace(getEnvDefault("OPENPOST_IMAGE_CAPTION_MODEL", "openai/gpt-6-luna")),
 		ImageCaptionProvider:    strings.TrimSpace(getEnvDefault("OPENPOST_IMAGE_CAPTION_PROVIDER", "")),
 		ImageCaptionRequireZDR:  getEnvBoolWithAliases(false, "OPENPOST_IMAGE_CAPTION_REQUIRE_ZDR"),
-		WorkflowDecisionModel:   strings.TrimSpace(getEnvDefault("OPENPOST_WORKFLOW_DECISION_MODEL", "typesafe/jev-1.13")),
+		WorkflowDecisionModel:   strings.TrimSpace(getEnvWithFallbacks("OPENPOST_DECISION_MODEL", "typesafe/jev-1.13", "OPENPOST_WORKFLOW_DECISION_MODEL")),
 		TextGenerationModel:     strings.TrimSpace(getEnvDefault("OPENPOST_TEXT_GENERATION_MODEL", "openai/gpt-6-luna")),
 		EditorAgentModel:        strings.TrimSpace(getEnvDefault("OPENPOST_EDITOR_AGENT_MODEL", "google/gemini-3.8-flash")),
 		MemeGeneratorEnabled:    getEnvBoolWithAliases(true, "OPENPOST_MEME_GENERATOR_ENABLED"),
@@ -324,7 +336,7 @@ func Load() *Config {
 		PexelsAPIKey:                 strings.TrimSpace(getEnvDefault("OPENPOST_PEXELS_API_KEY", "")),
 		UnsplashAccessKey:            strings.TrimSpace(getEnvDefault("OPENPOST_UNSPLASH_ACCESS_KEY", "")),
 		PixabayAPIKey:                strings.TrimSpace(getEnvDefault("OPENPOST_PIXABAY_API_KEY", "")),
-		FeedbackEnabled:              getEnvBoolWithAliases(false, "OPENPOST_FEEDBACK_ENABLED"),
+		FeedbackEnabled:              getEnvBoolWithAliases(edition == EditionSelfHost, "OPENPOST_FEEDBACK_ENABLED"),
 		FeedbackDestinationURL:       getEnvDefault("OPENPOST_FEEDBACK_DESTINATION_URL", ""),
 		FeedbackRecipient:            getEnvDefault("OPENPOST_FEEDBACK_RECIPIENT", ""),
 		FeedbackSupportURL:           getEnvDefault("OPENPOST_FEEDBACK_SUPPORT_URL", "https://github.com/getopenpost/openpost/issues/new"),
@@ -790,6 +802,11 @@ func (c *Config) ValidateManagedRuntimeSettings() error {
 	if err := c.ValidateManagedSettings(); err != nil {
 		return err
 	}
+	if c.FeedbackEnabled {
+		if err := ValidateFeedbackDestination(c.Edition == EditionCloud, c.FeedbackRecipient, c.FeedbackDestinationURL); err != nil {
+			return err
+		}
+	}
 	if c.Edition == EditionCloud {
 		if missing := c.missingCloudManagedConfig(); len(missing) > 0 {
 			return fmt.Errorf("OPENPOST_EDITION=cloud requires: %s", strings.Join(missing, ", "))
@@ -802,6 +819,7 @@ func (c *Config) missingCloudManagedConfig() []string {
 	missing := append([]string{}, c.missingCloudBillingConfig()...)
 	missing = append(missing, c.missingCloudAccountConfig()...)
 	missing = append(missing, c.invalidCloudContentAIConfig()...)
+	missing = append(missing, c.invalidCloudDecisionAIConfig()...)
 	missing = append(missing, c.missingCloudTelemetryConfig()...)
 	missing = append(missing, c.invalidCloudUsageBudgetConfig()...)
 	return missing
@@ -969,6 +987,66 @@ func (c *Config) invalidCloudContentAIConfig() []string {
 	return invalid
 }
 
+// EffectiveDecisionModel returns the canonical decision model, falling back to
+// the legacy workflow decision field if only the legacy field was populated.
+func (c *Config) EffectiveDecisionModel() string {
+	if model := strings.TrimSpace(c.DecisionModel); model != "" {
+		return model
+	}
+	return strings.TrimSpace(c.WorkflowDecisionModel)
+}
+
+// EffectiveDecisionProvider returns the OpenRouter provider pin for AI
+// decisions. Custom gateways return an empty provider because OpenRouter
+// provider routing does not apply to them.
+func (c *Config) EffectiveDecisionProvider() string {
+	if strings.TrimSpace(c.AIBaseURL) != "" {
+		return ""
+	}
+	if provider := strings.TrimSpace(c.DecisionAIProvider); provider != "" {
+		return provider
+	}
+	if strings.HasPrefix(strings.ToLower(c.EffectiveDecisionModel()), "typesafe/") {
+		return "typesafe"
+	}
+	return ""
+}
+
+func isMovingDecisionModelAlias(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return lower == "latest" || strings.HasSuffix(lower, ":latest") || strings.HasSuffix(lower, "-latest") || strings.HasSuffix(lower, "/latest")
+}
+
+// EffectiveDecisionRequireZDR returns the explicit decision ZDR setting when
+// configured, otherwise inheriting ContentAIRequireZDR (including runtime
+// managed-setting overrides).
+func (c *Config) EffectiveDecisionRequireZDR() bool {
+	if c.decisionAIRequireZDRSet {
+		return c.DecisionAIRequireZDR
+	}
+	return c.DecisionAIRequireZDR || c.ContentAIRequireZDR
+}
+
+func (c *Config) invalidCloudDecisionAIConfig() []string {
+	if strings.TrimSpace(c.AIAPIKey) == "" || !c.DecisionAIEnabled {
+		return nil
+	}
+	var invalid []string
+	model := c.EffectiveDecisionModel()
+	if model == "" {
+		invalid = append(invalid, "OPENPOST_DECISION_MODEL")
+	} else if isMovingDecisionModelAlias(model) {
+		invalid = append(invalid, "OPENPOST_DECISION_MODEL must pin a tested model version instead of a moving latest alias")
+	}
+	if c.EffectiveDecisionProvider() == "" {
+		invalid = append(invalid, "OPENPOST_DECISION_AI_PROVIDER")
+	}
+	if !c.EffectiveDecisionRequireZDR() {
+		invalid = append(invalid, "OPENPOST_DECISION_AI_REQUIRE_ZDR=true")
+	}
+	return invalid
+}
+
 func (c *Config) ValidateManagedSettings() error {
 	if c.Edition == EditionCloud && strings.TrimSpace(c.ConnectorsFile) != "" {
 		return fmt.Errorf("operator-installed connectors are limited to self-hosted deployments")
@@ -981,6 +1059,23 @@ func (c *Config) ValidateManagedSettings() error {
 	}
 	if c.DisableTikTokDirectPost && c.DisableTikTokInboxUpload {
 		return fmt.Errorf("OPENPOST_DISABLE_TIKTOK_DIRECT_POST and OPENPOST_DISABLE_TIKTOK_INBOX_UPLOAD cannot both be true; TikTok needs at least one posting mode")
+	}
+	return nil
+}
+
+// ValidateFeedbackDestination rejects partial overrides before an admin
+// can save settings that prevent startup or mislabel the recipient.
+func ValidateFeedbackDestination(hosted bool, recipient, webhook string) error {
+	recipient, webhook = strings.TrimSpace(recipient), strings.TrimSpace(webhook)
+	if !hosted && recipient == "" && webhook == "" {
+		return nil
+	}
+	if recipient == "" || webhook == "" {
+		return errors.New("set both OPENPOST_FEEDBACK_RECIPIENT and OPENPOST_FEEDBACK_DESTINATION_URL for a custom destination")
+	}
+	parsed, err := url.Parse(webhook)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
+		return errors.New("OPENPOST_FEEDBACK_DESTINATION_URL must be an HTTPS webhook URL")
 	}
 	return nil
 }

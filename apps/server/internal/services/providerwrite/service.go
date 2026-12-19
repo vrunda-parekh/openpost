@@ -608,15 +608,41 @@ func (s *Service) persistAmbiguous(ctx context.Context, attempt *models.Provider
 	})
 }
 
-func (s *Service) loadOrCreateAttempt(ctx context.Context, input Input) (*models.ProviderWriteAttempt, error) {
+// HasReceipt reports whether the latest write can finish without a new
+// submission. Older attempts must not exempt a fresh send from preflight.
+func (s *Service) HasReceipt(ctx context.Context, operationID string) (bool, error) {
+	attempt, err := s.latestAttempt(ctx, operationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch attempt.Status {
+	case StatusAccepted:
+		return true, nil
+	case StatusSending:
+		return attempt.ProviderReference != "" && attempt.SubmissionState == string(platform.PublishSubmissionPending), nil
+	case StatusAmbiguous:
+		return attempt.ProviderReference != "", nil
+	}
+	return false, nil
+}
+
+func (s *Service) latestAttempt(ctx context.Context, operationID string) (*models.ProviderWriteAttempt, error) {
 	var attempt models.ProviderWriteAttempt
 	err := s.db.NewSelect().Model(&attempt).
-		Where("operation_id = ?", input.OperationID).
+		Where("operation_id = ?", operationID).
 		Order("attempt_number DESC").
 		Limit(1).
 		Scan(ctx)
+	return &attempt, err
+}
+
+func (s *Service) loadOrCreateAttempt(ctx context.Context, input Input) (*models.ProviderWriteAttempt, error) {
+	attempt, err := s.latestAttempt(ctx, input.OperationID)
 	if err == nil {
-		return &attempt, nil
+		return attempt, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("load provider write attempt: %w", err)
@@ -1103,6 +1129,10 @@ func safeError(err error) (string, string, int) {
 	if errors.Is(err, ErrReconciliationExpired) {
 		return "reconciliation_expired", reconciliationExpiredCode, 0
 	}
+	var limit platform.TikTokPublishError
+	if errors.As(err, &limit) && limit.Valid() {
+		return "validation", string(limit), 0
+	}
 	var providerErr *platform.HTTPError
 	if errors.As(err, &providerErr) {
 		class := "provider_rejected"
@@ -1133,6 +1163,8 @@ func storedAttemptError(attempt *models.ProviderWriteAttempt) error {
 		err = &platform.HTTPError{StatusCode: attempt.ErrorHTTPStatus, Code: code, Subcode: subcode}
 	case attempt.Status == StatusAmbiguous:
 		err = ErrOutcomeAmbiguous
+	case attempt.SafeErrorClass == "validation" && platform.TikTokPublishError(attempt.SafeErrorCode).Valid():
+		err = platform.TikTokPublishError(attempt.SafeErrorCode)
 	default:
 		err = errors.New("provider write definitely failed")
 	}

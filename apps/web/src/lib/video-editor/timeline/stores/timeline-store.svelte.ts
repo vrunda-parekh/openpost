@@ -21,13 +21,16 @@ import { sliceClipFades } from '../../media/clip-fades';
 import type {
 	TimelineItem,
 	TimelineMarker,
-	TimelineTrack
+	TimelineTrack,
+	PointerTrack
 } from '#lib/video-editor/project/types.ts';
 import type { AudioEqSettings } from '#lib/video-editor/audio/types.ts';
 import { clampTimelineZoom } from '#lib/video-editor/timeline/zoom.ts';
 import { calculateTrimSourceUpdate } from '../utils/trim-utils';
 import { calculateSplitSourceBoundaries } from '../utils/source-calculations';
 import { hasVariableSpeed, variableSpeedSplitBoundaries } from '../source-time-map';
+import { trimFocus } from '../../demo/focus-timeline.ts';
+import { remapScreen } from '../../demo/demo-layout.ts';
 import { synchronizeTranscriptCaptionsAfterSplit } from '../../transcript/split-transcript-captions';
 import { playhead } from '../../preview/playhead.svelte';
 import { sameItems } from '../../preview/stable-list';
@@ -138,6 +141,7 @@ interface TimelineState {
 
 let index = $state.raw(buildIndex([]));
 let tracks = $state.raw<TimelineTrack[]>([]);
+let pointerTracks = $state.raw<PointerTrack[]>([]);
 let markers = $state.raw<TimelineMarker[]>([]);
 
 const state = $state<TimelineState>({
@@ -167,7 +171,19 @@ function publishIndex(next: ItemsIndex): void {
 }
 
 function publishItems(next: TimelineItem[]): void {
-	const items = synchronizeSequenceColorGradeRanges(next);
+	const items = synchronizeSequenceColorGradeRanges(
+		next.map((item) => {
+			if (item.demo?.role !== 'screen' || !item.demo.focus?.length) return item;
+			const old = index.itemById.get(item.id);
+			return old === item ||
+				(old &&
+					old.sourceStart === item.sourceStart &&
+					old.sourceEnd === item.sourceEnd &&
+					old.durationInFrames === item.durationInFrames)
+				? item
+				: trimFocus(item, state.settings.fps);
+		})
+	);
 	const previous = untrack(() => index);
 	publishIndex(buildIndex(items, previous));
 }
@@ -233,6 +249,13 @@ function patchedItems(
 }
 
 export const timelineStore = {
+	get pointerTracks() {
+		return pointerTracks;
+	},
+	_setPointerTracks(next: PointerTrack[]) {
+		pointerTracks = next;
+		state.isDirty = true;
+	},
 	get items(): TimelineItem[] {
 		return index.items;
 	},
@@ -317,10 +340,12 @@ export const timelineStore = {
 		markers?: TimelineMarker[];
 		zoomLevel?: number;
 		scrollPosition?: number;
+		pointerTracks?: PointerTrack[];
 		masterVolumeDb?: number;
 		masterMuted?: boolean;
 		busAudioEq?: AudioEqSettings;
 	}): void {
+		if ('pointerTracks' in next) pointerTracks = next.pointerTracks ?? [];
 		if (next.tracks) tracks = next.tracks;
 		if (next.inPoint !== undefined) state.inPoint = next.inPoint;
 		if (next.outPoint !== undefined) state.outPoint = next.outPoint;
@@ -362,6 +387,7 @@ export const timelineStore = {
 		state.selectedMarkerId = null;
 		playhead.set(0);
 		state.seekLocked = false;
+		pointerTracks = [];
 		state.masterVolumeDb = 0;
 		state.masterMuted = false;
 		state.busAudioEq = undefined;
@@ -486,6 +512,14 @@ export const timelineStore = {
 			}
 			nextItems = replaceItems(index.items, new Map([[item.id, leftItem]]));
 		}
+		if (item.demo?.role === 'screen') {
+			const ids = new Map([[item.id, rightItem.id]]);
+			nextItems = nextItems.map((other) =>
+				other.from >= frame && (other.callout || other.demo?.role === 'camera')
+					? { ...other, ...remapScreen(other, ids) }
+					: other
+			);
+		}
 		publishItems([...nextItems, rightItem]);
 		return {
 			leftItem: index.itemById.get(leftItem.id) ?? leftItem,
@@ -607,6 +641,7 @@ export const timelineStore = {
 		markers = [];
 		state.selectedMarkerId = null;
 		state.seekLocked = false;
+		pointerTracks = [];
 		state.masterVolumeDb = 0;
 		state.masterMuted = false;
 		state.busAudioEq = undefined;

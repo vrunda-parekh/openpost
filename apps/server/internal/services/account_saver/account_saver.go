@@ -334,6 +334,9 @@ func persistSaveAccountRows(txCtx context.Context, tx bun.Tx, first SaveAccountI
 			if _, err := tx.NewInsert().Model(account).Exec(txCtx); err != nil {
 				return err
 			}
+			if err := enableConnectDefaults(txCtx, tx, account, first.UserID, now); err != nil {
+				return err
+			}
 			continue
 		}
 		if _, err := tx.NewUpdate().
@@ -918,14 +921,36 @@ func (s *AccountSaver) SavePublishingAccounts(ctx context.Context, tx bun.Tx, ac
 	}
 	now := time.Now().UTC()
 	for _, a := range accounts {
-		if err := persistPublishingAccount(ctx, tx, a, used, now); err != nil {
+		if err := persistPublishingAccount(ctx, tx, a, actor.UserID, used, now); err != nil {
 			return err
 		}
 	}
 	return claimFirstConnection(ctx, tx, SaveAccountInput{WorkspaceID: workspaceID}, accounts[0], now)
 }
 
-func persistPublishingAccount(ctx context.Context, tx bun.Tx, a *models.SocialAccount, used map[string]string, now time.Time) error {
+// connectDefaultFeatures start for every new account so its Analytics and
+// Inbox fill without a separate visit to account settings. Direct messages
+// stay opt-in. Direct X reads spend the workspace's paid X budget, so X waits
+// for an explicit choice. Supported-feature checks still gate collection.
+var connectDefaultFeatures = []string{"analytics", "engagement"}
+
+func enableConnectDefaults(ctx context.Context, tx bun.Tx, a *models.SocialAccount, userID string, now time.Time) error {
+	if a.Platform == "x" && a.PublishingConnectionID == "" {
+		return nil
+	}
+	for _, feature := range connectDefaultFeatures {
+		row := &models.AccountFeature{
+			SocialAccountID: a.ID, WorkspaceID: a.WorkspaceID, Feature: feature, Enabled: true,
+			DecidedByUserID: userID, Source: "connect_default", DecidedAt: now,
+		}
+		if _, err := tx.NewInsert().Model(row).On("CONFLICT (social_account_id, feature) DO NOTHING").Exec(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func persistPublishingAccount(ctx context.Context, tx bun.Tx, a *models.SocialAccount, userID string, used map[string]string, now time.Time) error {
 	insert := a.ID == ""
 	if insert {
 		a.ID = uuid.NewString()
@@ -940,8 +965,10 @@ func persistPublishingAccount(ctx context.Context, tx bun.Tx, a *models.SocialAc
 	a.IsActive = true
 	a.ErrorMessage = ""
 	if insert {
-		_, err := tx.NewInsert().Model(a).Exec(ctx)
-		return err
+		if _, err := tx.NewInsert().Model(a).Exec(ctx); err != nil {
+			return err
+		}
+		return enableConnectDefaults(ctx, tx, a, userID, now)
 	}
 	result, err := tx.NewUpdate().Model(a).Column("slug", "account_username", "account_avatar_url", "profile_fetched_at", "capability_checked_at", "capability_state_json", "is_active", "error_message").
 		WherePK().Where("workspace_id = ? AND publishing_connection_id = ? AND backend_account_id = ? AND account_id = ?", a.WorkspaceID, a.PublishingConnectionID, a.BackendAccountID, a.AccountID).Exec(ctx)

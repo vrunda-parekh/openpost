@@ -199,6 +199,20 @@ func TestRejectionAfterAPartlyLiveWriteIsNeverRetrySafe(t *testing.T) {
 	require.Equal(t, 1, sends, "a partly live write must not be sent again")
 }
 
+func TestTikTokLimitsReceiptRetainsOnlyKnownReasons(t *testing.T) {
+	class, code, status := safeError(fmt.Errorf("private provider details: %w", platform.TikTokAudienceUnavailable))
+	require.Equal(t, "validation", class)
+	require.Equal(t, "tiktok_audience_unavailable", code)
+	require.Zero(t, status)
+	replayed := storedAttemptError(&models.ProviderWriteAttempt{
+		Status: StatusDefiniteFailure, SafeErrorClass: class, SafeErrorCode: code,
+	})
+	require.ErrorIs(t, replayed, platform.TikTokAudienceUnavailable)
+
+	_, code, _ = safeError(platform.TikTokPublishError("private provider details"))
+	require.Empty(t, code)
+}
+
 func TestStoredMetaFailureReconstructsCodeAndSubcodeForReplay(t *testing.T) {
 	db := newProviderWriteTestDB(t)
 	service := New(db)
