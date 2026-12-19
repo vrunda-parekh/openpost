@@ -35,6 +35,7 @@ type FacebookAdapter struct {
 	clientSecret string
 	redirectURI  string
 	graphVersion string
+	configID     string
 }
 
 func NewFacebookAdapter(clientID, clientSecret, redirectURI string) *FacebookAdapter {
@@ -70,14 +71,52 @@ func (f *FacebookAdapter) GenerateAuthURL(state string) (string, map[string]stri
 	params.Set(oauthParamClientID, f.clientID)
 	params.Set(oauthParamRedirectURI, f.redirectURI)
 	params.Set("response_type", oauthResponseType)
-	params.Set("scope", strings.Join(facebookScopes(), ","))
 	params.Set("state", state)
+	if f.configID != "" {
+		// Facebook Login for Business configurations own the permission set.
+		// For system-user configurations, explicitly select the code response.
+		params.Set("config_id", f.configID)
+		params.Set("override_default_response_type", "true")
+		return facebookOAuthBaseURL + "/" + f.graphVersion + "/dialog/oauth?" + params.Encode(), nil
+	}
+	params.Set("scope", strings.Join(facebookScopes(), ","))
 	params.Set("auth_type", "rerequest")
 	return facebookOAuthBaseURL + "/" + f.graphVersion + "/dialog/oauth?" + params.Encode(), nil
 }
 
 func (f *FacebookAdapter) ExchangeCode(ctx context.Context, code string, _ map[string]string) (*TokenResult, error) {
-	token, err := exchangeMetaAuthCode(ctx, f.graphURL, f.clientID, f.clientSecret, f.redirectURI, "facebook", code)
+	token, err := exchangeMetaCode(ctx, f.graphURL, f.clientID, f.clientSecret, f.redirectURI, "facebook", code)
+	if err != nil {
+		return nil, err
+	}
+	if f.configID != "" {
+		// Business Login may issue a system-user token, for which fb_exchange_token
+		// is not valid. Inspect its type first and only extend short user tokens.
+		connectionType, inspectedScopes, err := f.configuredLoginToken(ctx, token.AccessToken)
+		if err != nil {
+			return nil, err
+		}
+		if connectionType == "facebook_login" && metaTokenIsShortLived(token) {
+			token, err = exchangeMetaLongLivedToken(ctx, f.graphURL, f.clientID, f.clientSecret, "facebook", token.AccessToken)
+			if err != nil {
+				return nil, err
+			}
+		}
+		scopes := inspectedScopes
+		if connectionType == "facebook_login" {
+			scopes, err = fetchMetaGrantedScopes(ctx, f.graphURL, token.AccessToken)
+			if err != nil {
+				return nil, fmt.Errorf("facebook granted permissions: %w", err)
+			}
+		}
+		if err := validateFacebookPageScopes(scopes); err != nil {
+			return nil, err
+		}
+		token = tokenWithGrantedScopes(token, scopes)
+		token.Extra["connection_type"] = connectionType
+		return token, nil
+	}
+	token, err = exchangeMetaLongLivedToken(ctx, f.graphURL, f.clientID, f.clientSecret, "facebook", token.AccessToken)
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +125,58 @@ func (f *FacebookAdapter) ExchangeCode(ctx context.Context, code string, _ map[s
 		return nil, fmt.Errorf("facebook granted permissions: %w", err)
 	}
 	return tokenWithGrantedScopes(token, scopes), nil
+}
+
+func (f *FacebookAdapter) configuredLoginToken(ctx context.Context, accessToken string) (string, []string, error) {
+	query := url.Values{"input_token": {accessToken}}
+	requestURL := f.graphURL("debug_token") + "?" + query.Encode()
+	body, err := doMetaRequest(ctx, http.MethodGet, requestURL, nil, map[string]string{headerAuthorization: "Bearer " + f.clientID + "|" + f.clientSecret})
+	if err != nil {
+		return "", nil, fmt.Errorf("facebook configured login token inspection: %w", err)
+	}
+	var result struct {
+		Data struct {
+			AppID   string   `json:"app_id"`
+			IsValid bool     `json:"is_valid"`
+			Type    string   `json:"type"`
+			Scopes  []string `json:"scopes"`
+		} `json:"data"`
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return "", nil, fmt.Errorf("decoding Facebook configured login token inspection: %w", err)
+	}
+	if err := metaGraphEmbeddedError(result.Error); err != nil {
+		return "", nil, fmt.Errorf("facebook configured login token inspection: %w", err)
+	}
+	if !result.Data.IsValid || result.Data.AppID != f.clientID {
+		return "", nil, fmt.Errorf("facebook configured login token is invalid for this app")
+	}
+	switch result.Data.Type {
+	case "USER":
+		return "facebook_login", result.Data.Scopes, nil
+	case "SYSTEM_USER":
+		return "unified_login", result.Data.Scopes, nil
+	default:
+		return "", nil, fmt.Errorf("facebook configured login returned an unsupported token type")
+	}
+}
+
+func validateFacebookPageScopes(scopes []string) error {
+	granted := make(map[string]bool, len(scopes))
+	for _, scope := range scopes {
+		granted[scope] = true
+	}
+	missing := make([]string, 0, 3)
+	for _, scope := range []string{"pages_show_list", "pages_read_engagement", "pages_manage_posts"} {
+		if !granted[scope] {
+			missing = append(missing, scope)
+		}
+	}
+	if len(missing) != 0 {
+		return fmt.Errorf("facebook Business Login did not grant required Page permissions: %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 func exchangeMetaAuthCode(ctx context.Context, graphURL func(string) string, clientID, clientSecret, redirectURI, providerName, code string) (*TokenResult, error) {

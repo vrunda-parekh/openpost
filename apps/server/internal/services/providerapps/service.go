@@ -32,6 +32,7 @@ type UpsertInput struct {
 	ClientID       string
 	ClientSecret   *string
 	RedirectURI    string
+	ConfigID       string
 	InstanceURL    string
 	BotToken       *string
 	BotUsername    string
@@ -87,6 +88,7 @@ func (s *Service) UpsertProviderApp(ctx context.Context, input UpsertInput) (mod
 		Name:           input.Name,
 		ClientID:       input.ClientID,
 		RedirectURI:    input.RedirectURI,
+		ConfigID:       input.ConfigID,
 		InstanceURL:    input.InstanceURL,
 		BotUsername:    input.BotUsername,
 	})
@@ -136,6 +138,7 @@ func (s *Service) UpsertProviderApp(ctx context.Context, input UpsertInput) (mod
 		ClientID:         app.ClientID,
 		ClientSecretEnc:  clientSecretEnc,
 		RedirectURI:      app.RedirectURI,
+		ConfigID:         app.ConfigID,
 		InstanceURL:      app.InstanceURL,
 		BotTokenEnc:      botTokenEnc,
 		BotUsername:      app.BotUsername,
@@ -149,7 +152,7 @@ func (s *Service) UpsertProviderApp(ctx context.Context, input UpsertInput) (mod
 		row.CreatedAt = now
 		_, err = s.db.NewInsert().
 			Model(&row).
-			Column("id", "provider", "connection_mode", "name", "client_id", "client_secret_encrypted", "redirect_uri", "instance_url", "bot_token_encrypted", "bot_username", "webhook_secret_encrypted", "is_active", "created_at", "updated_at").
+			Column("id", "provider", "connection_mode", "name", "client_id", "client_secret_encrypted", "redirect_uri", "config_id", "instance_url", "bot_token_encrypted", "bot_username", "webhook_secret_encrypted", "is_active", "created_at", "updated_at").
 			Exec(ctx)
 		if err != nil {
 			return models.ProviderApp{}, false, fmt.Errorf("failed to save provider app: %w", err)
@@ -159,7 +162,7 @@ func (s *Service) UpsertProviderApp(ctx context.Context, input UpsertInput) (mod
 
 	_, err = s.db.NewUpdate().
 		Model(&row).
-		Column("provider", "connection_mode", "name", "client_id", "client_secret_encrypted", "redirect_uri", "instance_url", "bot_token_encrypted", "bot_username", "webhook_secret_encrypted", "is_active", "updated_at").
+		Column("provider", "connection_mode", "name", "client_id", "client_secret_encrypted", "redirect_uri", "config_id", "instance_url", "bot_token_encrypted", "bot_username", "webhook_secret_encrypted", "is_active", "updated_at").
 		WherePK().
 		Exec(ctx)
 	if err != nil {
@@ -205,6 +208,7 @@ func (s *Service) toAppConfig(app models.ProviderApp) (platform.AppConfig, error
 		ClientID:       app.ClientID,
 		ClientSecret:   clientSecret,
 		RedirectURI:    app.RedirectURI,
+		ConfigID:       app.ConfigID,
 		InstanceURL:    app.InstanceURL,
 		BotToken:       botToken,
 		BotUsername:    app.BotUsername,

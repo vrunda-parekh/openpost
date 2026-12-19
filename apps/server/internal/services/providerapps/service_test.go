@@ -46,3 +46,23 @@ func TestInstagramLoginAppsKeepSeparateSecrets(t *testing.T) {
 	require.Equal(t, "facebook-id", byMethod["oauth"].ClientID)
 	require.Equal(t, "updated-instagram-id", byMethod["instagram_login"].ClientID)
 }
+
+func TestFacebookBusinessLoginConfigIDPersistsWithProviderApp(t *testing.T) {
+	service := NewService(createProviderAppsTestDB(t), crypto.NewTokenEncryptor("0123456789abcdef0123456789abcdef"))
+	secret := "facebook-secret"
+	_, _, err := service.UpsertProviderApp(t.Context(), UpsertInput{
+		Provider: "facebook", ClientID: "facebook-id", ClientSecret: &secret,
+		RedirectURI: "https://app.example/api/v1/accounts/facebook/callback", ConfigID: "business-config", IsActive: true,
+	})
+	require.NoError(t, err)
+
+	configs, err := service.ListActiveAppConfigs(t.Context())
+	require.NoError(t, err)
+	require.Len(t, configs, 1)
+	require.Equal(t, "business-config", configs[0].ConfigID)
+	require.Equal(t, secret, configs[0].ClientSecret)
+	rows, err := service.ListProviderApps(t.Context())
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "business-config", rows[0].ConfigID)
+}

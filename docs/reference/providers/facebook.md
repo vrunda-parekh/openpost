@@ -6,7 +6,7 @@ Facebook Pages uses Meta OAuth, asks the user to choose a Page, and stores the s
 
 ## Requirements
 
-- Meta developer app with Facebook Login configured
+- Meta developer app configured for Facebook Login or Facebook Login for Business
 - OAuth redirect URL:
 
 ```text
@@ -33,12 +33,15 @@ Configure Facebook through the provider app registry. For bootstrap/self-hosting
   {
     "provider": "facebook",
     "client_id": "your-meta-app-id",
-    "client_secret": "your-meta-app-secret"
+    "client_secret": "your-meta-app-secret",
+    "config_id": "your-facebook-login-for-business-config-id"
   }
 ]
 ```
 
-If `redirect_uri` is omitted, OpenPost derives it from `OPENPOST_APP_URL`.
+When `config_id` is set, OpenPost uses that Facebook Login for Business configuration instead of sending a classic OAuth scope list. The configuration must include the permissions needed by your enabled Facebook features. For Facebook Page selection and publishing, grant `pages_show_list`, `pages_read_engagement`, and `pages_manage_posts`. Optional features need additional permissions: `business_management` for Business Portfolio Page discovery; `pages_read_user_content` and `pages_manage_engagement` for comments; `pages_manage_metadata` and `pages_messaging` for Page messaging. Meta may require app review and business verification before people outside app roles can grant these permissions.
+
+Without `config_id`, OpenPost retains the classic Facebook Login flow and requests its existing scope list. If `redirect_uri` is omitted, OpenPost derives it from `OPENPOST_APP_URL`. Database-backed instance-admin provider app configuration also accepts `config_id`; it is non-secret app configuration metadata.
 
 ## Current Scope
 

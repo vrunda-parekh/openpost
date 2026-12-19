@@ -17071,6 +17071,10 @@
 						"description": "OAuth client or application ID",
 						"type": "string"
 					},
+					"config_id": {
+						"description": "Meta Facebook Login for Business configuration ID",
+						"type": "string"
+					},
 					"connection_mode": {
 						"description": "Instance-owned provider connection mode",
 						"type": "string"
@@ -21991,6 +21995,10 @@
 					},
 					"client_secret": {
 						"description": "OAuth client secret. Omit to preserve the existing secret when updating.",
+						"type": "string"
+					},
+					"config_id": {
+						"description": "Meta Facebook Login for Business configuration ID",
 						"type": "string"
 					},
 					"connection_mode": {

@@ -52,6 +52,7 @@ type ProviderApp struct {
 	ClientID         string    `bun:",notnull,default:''" json:"client_id"`
 	ClientSecretEnc  []byte    `bun:"client_secret_encrypted" json:"-"`
 	RedirectURI      string    `bun:",notnull,default:''" json:"redirect_uri"`
+	ConfigID         string    `bun:"config_id,notnull,default:''" json:"config_id,omitempty"`
 	InstanceURL      string    `bun:",notnull,default:''" json:"instance_url"`
 	BotTokenEnc      []byte    `bun:"bot_token_encrypted" json:"-"`
 	BotUsername      string    `bun:"bot_username,notnull,default:''" json:"bot_username"`
