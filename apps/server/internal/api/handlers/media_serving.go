@@ -41,11 +41,12 @@ func (h *MediaHandler) mediaFileHandler(allowTrashPreview bool, serve func(echo.
 
 func (h *MediaHandler) serveMedia(c echo.Context, media *models.MediaAttachment) error {
 	contentType := setMediaResponseHeaders(c.Response().Header(), media.MimeType, media.OriginalFilename)
-	if redirected, err := h.redirectToStoredObject(c, media.FilePath, contentType); redirected || err != nil {
+	key := filepath.Base(media.FilePath)
+	if redirected, err := h.redirectToStoredObject(c, key, contentType); redirected || err != nil {
 		return err
 	}
 	// Stored media never changes under its id, so its creation time is its modification time.
-	return h.serveStoredObject(c, filepath.Base(media.FilePath), contentType, media.CreatedAt, "media file not found")
+	return h.serveStoredObject(c, key, contentType, media.CreatedAt, "media file not found")
 }
 
 // redirectToStoredObject sends an authorized browser read of an original to a
