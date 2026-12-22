@@ -214,3 +214,192 @@ func TestLocalStorageStreamsBrowserMediaPlayback(t *testing.T) {
 	require.Empty(t, response.Header().Get("Location"))
 	require.Equal(t, "0123456789", response.Body.String())
 }
+
+// Legacy local records store absolute /data/media/<filename> paths in file_path.
+// Direct browser navigation must presign the same flat object key that streamed
+// reads, thumbnails, avatars, and S3 uploads use.
+func TestLegacyLocalMediaPathsRedirectToFlatS3ObjectKeys(t *testing.T) {
+	t.Parallel()
+
+	type legacyFixture struct {
+		id         string
+		fileName   string
+		content    string
+		thumbMDKey string
+		thumbMD    string
+		thumbSMKey string
+		thumbSM    string
+	}
+	fixtures := []legacyFixture{
+		{
+			id:         "900f0b2f-c730-4ee3-b67e-85e0fc64b280",
+			fileName:   "900f0b2f-c730-4ee3-b67e-85e0fc64b280.png",
+			content:    "png-bytes-900f",
+			thumbMDKey: "md_900f0b2f-c730-4ee3-b67e-85e0fc64b280.jpg",
+			thumbMD:    "jpg-md-900f",
+			thumbSMKey: "sm_900f0b2f-c730-4ee3-b67e-85e0fc64b280.jpg",
+			thumbSM:    "jpg-sm-900f",
+		},
+		{
+			id:         "2af84927-774c-474e-a9e9-91544444656e",
+			fileName:   "2af84927-774c-474e-a9e9-91544444656e.png",
+			content:    "png-bytes-2af8",
+			thumbMDKey: "md_2af84927-774c-474e-a9e9-91544444656e.jpg",
+			thumbMD:    "jpg-md-2af8",
+			thumbSMKey: "sm_2af84927-774c-474e-a9e9-91544444656e.jpg",
+			thumbSM:    "jpg-sm-2af8",
+		},
+	}
+
+	avatars := map[string]string{
+		"avatar_account_8e41153f-8fbf-43f0-a0fd-8abf9c897c5c_e6886c3d-1128-4b3a-be58-4fbab5ae7e44.jpg": "avatar-ig",
+		"avatar_account_a90bc4a4-7c1b-406a-943d-c43d4ce1f124_34757666-b8bf-4545-914f-92d9ad08165d.jpg": "avatar-fb",
+	}
+
+	local := mediastore.NewLocalStorage(t.TempDir(), "/media")
+	for _, f := range fixtures {
+		_, err := local.Save(t.Context(), f.fileName, strings.NewReader(f.content))
+		require.NoError(t, err)
+		_, err = local.Save(t.Context(), f.thumbMDKey, strings.NewReader(f.thumbMD))
+		require.NoError(t, err)
+		_, err = local.Save(t.Context(), f.thumbSMKey, strings.NewReader(f.thumbSM))
+		require.NoError(t, err)
+	}
+	for key, content := range avatars {
+		_, err := local.Save(t.Context(), key, strings.NewReader(content))
+		require.NoError(t, err)
+	}
+
+	store := &presigningMediaStore{LocalStorage: local}
+	srv := newMediaDirectUploadTestServer(t, store, entitlements.NewSelfHostedService())
+	profileHandler := NewProfileHandler(srv.db, nil, store)
+	srv.echo.GET("/avatars/:id", profileHandler.serveAvatar)
+	srv.echo.HEAD("/avatars/:id", profileHandler.serveAvatar)
+
+	for _, f := range fixtures {
+		_, err := srv.db.NewInsert().Model(&models.MediaAttachment{
+			ID:               f.id,
+			WorkspaceID:      "ws-1",
+			FilePath:         "/data/media/" + f.fileName,
+			StorageType:      "local",
+			MimeType:         "image/png",
+			Size:             int64(len(f.content)),
+			FileHash:         "hash-" + f.id,
+			ProcessingStatus: "ready",
+			ThumbnailsJSON:   `{"md":"` + f.thumbMDKey + `","sm":"` + f.thumbSMKey + `"}`,
+		}).Exec(t.Context())
+		require.NoError(t, err)
+	}
+	// Missing object backing a DB record should answer 404 when streamed.
+	_, err := srv.db.NewInsert().Model(&models.MediaAttachment{
+		ID:               "5df338f7-6ab4-4850-a46a-3bc6766103a4",
+		WorkspaceID:      "ws-1",
+		FilePath:         "/data/media/5df338f7-6ab4-4850-a46a-3bc6766103a4.png",
+		StorageType:      "local",
+		MimeType:         "image/png",
+		Size:             10,
+		FileHash:         "hash-missing",
+		ProcessingStatus: "failed",
+	}).Exec(t.Context())
+	require.NoError(t, err)
+
+	for _, f := range fixtures {
+		// Direct browser navigation redirects to the normalized flat R2 object key.
+		nav := mediaRead{
+			path:   "/media/" + f.id,
+			mode:   "navigate",
+			dest:   "document",
+			cookie: "web-token",
+		}.serve(t, srv)
+		require.Equal(t, http.StatusFound, nav.Code, f.id)
+		require.Equal(t, "https://account.r2.cloudflarestorage.com/openpost/"+f.fileName+"?X-Amz-Signature=signed", nav.Header().Get("Location"), f.id)
+		require.NotContains(t, nav.Header().Get("Location"), "/data/media/", f.id)
+		require.Equal(t, "private, no-store", nav.Header().Get("Cache-Control"), f.id)
+		require.Equal(t, "no-referrer", nav.Header().Get("Referrer-Policy"), f.id)
+
+		// Streamed bearer and CORS reads serve the flat object key without redirecting.
+		for name, read := range map[string]mediaRead{
+			"bearer": {path: "/media/" + f.id, bearer: "web-token"},
+			"cors":   {path: "/media/" + f.id, mode: "cors", dest: "empty", cookie: "web-token"},
+		} {
+			resp := read.serve(t, srv)
+			require.Equal(t, http.StatusOK, resp.Code, f.id+" "+name)
+			require.Empty(t, resp.Header().Get("Location"), f.id+" "+name)
+			require.Equal(t, "image/png", resp.Header().Get("Content-Type"), f.id+" "+name)
+			require.Equal(t, f.content, resp.Body.String(), f.id+" "+name)
+		}
+
+		// Thumbnails serve flat keys without redirecting.
+		for size, want := range map[string]string{"md": f.thumbMD, "sm": f.thumbSM} {
+			resp := mediaRead{path: "/media/" + f.id + "/thumb/" + size, cookie: "web-token"}.serve(t, srv)
+			require.Equal(t, http.StatusOK, resp.Code, f.id+" "+size)
+			require.Empty(t, resp.Header().Get("Location"), f.id+" "+size)
+			require.Equal(t, "image/jpeg", resp.Header().Get("Content-Type"), f.id+" "+size)
+			require.Equal(t, want, resp.Body.String(), f.id+" "+size)
+		}
+	}
+
+	require.Len(t, store.reads, len(fixtures))
+	require.Equal(t, mediastore.PresignedReadInput{Key: "900f0b2f-c730-4ee3-b67e-85e0fc64b280.png", ContentType: "image/png"}, store.reads[0])
+	require.Equal(t, mediastore.PresignedReadInput{Key: "2af84927-774c-474e-a9e9-91544444656e.png", ContentType: "image/png"}, store.reads[1])
+
+	// Unauthorized direct navigation must not sign or redirect.
+	unauth := mediaRead{path: "/media/900f0b2f-c730-4ee3-b67e-85e0fc64b280", mode: "navigate", dest: "document"}.serve(t, srv)
+	require.Equal(t, http.StatusUnauthorized, unauth.Code)
+	require.Empty(t, unauth.Header().Get("Location"))
+	require.Len(t, store.reads, len(fixtures))
+
+	// Avatars serve flat keys directly.
+	for key, content := range avatars {
+		resp := mediaRead{path: "/avatars/" + key}.serve(t, srv)
+		require.Equal(t, http.StatusOK, resp.Code, key)
+		require.Empty(t, resp.Header().Get("Location"), key)
+		require.Equal(t, "image/jpeg", resp.Header().Get("Content-Type"), key)
+		require.Equal(t, content, resp.Body.String(), key)
+	}
+	missingAvatar := mediaRead{path: "/avatars/avatar_account_missing.jpg"}.serve(t, srv)
+	require.Equal(t, http.StatusNotFound, missingAvatar.Code)
+
+	// Missing DB row and missing backing object both answer 404 JSON.
+	missingRow := mediaRead{path: "/media/does-not-exist", bearer: "web-token"}.serve(t, srv)
+	require.Equal(t, http.StatusNotFound, missingRow.Code)
+	require.Contains(t, missingRow.Header().Get("Content-Type"), "application/json")
+
+	missingObj := mediaRead{path: "/media/5df338f7-6ab4-4850-a46a-3bc6766103a4", bearer: "web-token"}.serve(t, srv)
+	require.Equal(t, http.StatusNotFound, missingObj.Code)
+	require.Contains(t, missingObj.Header().Get("Content-Type"), "application/json")
+}
+
+// Local storage direct browser navigation with legacy /data/media/<filename>
+// paths keeps streaming from the flat local key with no redirect.
+func TestLocalStorageLegacyMediaPathStreamsDirectNavigation(t *testing.T) {
+	t.Parallel()
+	local := mediastore.NewLocalStorage(t.TempDir(), "/media")
+	const fileName = "900f0b2f-c730-4ee3-b67e-85e0fc64b280.png"
+	_, err := local.Save(t.Context(), fileName, strings.NewReader("png-local-bytes"))
+	require.NoError(t, err)
+
+	srv := newMediaDirectUploadTestServer(t, local, entitlements.NewSelfHostedService())
+	_, err = srv.db.NewInsert().Model(&models.MediaAttachment{
+		ID:               "900f0b2f-c730-4ee3-b67e-85e0fc64b280",
+		WorkspaceID:      "ws-1",
+		FilePath:         "/data/media/" + fileName,
+		StorageType:      "local",
+		MimeType:         "image/png",
+		Size:             15,
+		FileHash:         "hash-local-900f",
+		ProcessingStatus: "ready",
+	}).Exec(t.Context())
+	require.NoError(t, err)
+
+	resp := mediaRead{
+		path:   "/media/900f0b2f-c730-4ee3-b67e-85e0fc64b280",
+		mode:   "navigate",
+		dest:   "document",
+		cookie: "web-token",
+	}.serve(t, srv)
+	require.Equal(t, http.StatusOK, resp.Code)
+	require.Empty(t, resp.Header().Get("Location"))
+	require.Equal(t, "image/png", resp.Header().Get("Content-Type"))
+	require.Equal(t, "png-local-bytes", resp.Body.String())
+}
